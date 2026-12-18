@@ -1,0 +1,965 @@
+import {
+  CANONICAL_DECIMALS,
+  centUnit,
+  computeNiceAxisMax,
+  formatCentEditable,
+  formatCompactFigure,
+  maxTargetAtomic,
+  parseTargetUsdc,
+  pow10,
+} from './domain/amount.ts';
+import {
+  computeInitialSuggestedTarget,
+  evaluateCover,
+  evaluateFreshness,
+  type CoverDecision,
+  type FreshnessStatus,
+} from './domain/cover.ts';
+import { NetworkPolicy, PolicyError, TOTAL_FLOW_TIMEOUT_MS } from './net/policy.ts';
+import {
+  fetchVerifiedTokens,
+  probeConfidentialAccess,
+  requestVerifiedQuote,
+  type AccessProbeOutcome,
+} from './net/quote.ts';
+import {
+  fetchIntentsSalt,
+  simulateEmptyIntentWithKeyA,
+  type EmptyIntentSimulationSummary,
+} from './net/rpc.ts';
+import {
+  PrivateSessionManager,
+  SessionError,
+  type Eip1193Provider,
+  type PrivateBalanceSnapshot,
+} from './net/session.ts';
+import type { VerifiedQuote, VerifiedTokenCatalog } from './net/validate.ts';
+import { renderProofPanel } from './ui/proof.ts';
+import { CalibratedRulerView } from './ui/rule.ts';
+
+declare global {
+  interface Window {
+    ethereum?: Eip1193Provider;
+  }
+}
+
+interface AppState {
+  phase: 'idle' | 'loading' | 'ready' | 'error';
+  loadingStep: string;
+  catalog: VerifiedTokenCatalog | null;
+  balance: PrivateBalanceSnapshot | null;
+  balanceError: string | null;
+  simulation: EmptyIntentSimulationSummary | null;
+  simulationError: string | null;
+  quote: VerifiedQuote | null;
+  quoteError: string | null;
+  advancedProbe: AccessProbeOutcome | null;
+  basicProbe: AccessProbeOutcome | null;
+  activeQuoteMode: 'public' | 'advanced';
+  confidentialUnavailable: boolean;
+  targetAtomic: bigint | null;
+  initialSuggestedTarget: bigint | null;
+  userHasEditedTarget: boolean;
+  inputRaw: string;
+  inputError: string | null;
+  axisMaxAtomic: bigint;
+  isDragging: boolean;
+  proofOpen: boolean;
+  retryBlockedUntilMs: number;
+  freshness: FreshnessStatus | null;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function makeIndicatorSvg(kind: 'covered' | 'shortfall' | 'warning' | 'none'): SVGSVGElement | null {
+  if (kind === 'none') return null;
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+
+  if (kind === 'covered') {
+    const circle = document.createElementNS(SVG_NS, 'circle');
+    circle.setAttribute('cx', '8');
+    circle.setAttribute('cy', '8');
+    circle.setAttribute('r', '5.5');
+    circle.setAttribute('fill', 'currentColor');
+    svg.appendChild(circle);
+  } else if (kind === 'shortfall') {
+    // Symmetrical non-color geometric notch mark (open diamond)
+    const poly = document.createElementNS(SVG_NS, 'polygon');
+    poly.setAttribute('points', '8,2 14,8 8,14 2,8');
+    poly.setAttribute('fill', 'none');
+    poly.setAttribute('stroke', 'currentColor');
+    poly.setAttribute('stroke-width', '2');
+    svg.appendChild(poly);
+  } else {
+    const tri = document.createElementNS(SVG_NS, 'polygon');
+    tri.setAttribute('points', '8,2 14.5,13 1.5,13');
+    tri.setAttribute('fill', 'none');
+    tri.setAttribute('stroke', 'currentColor');
+    tri.setAttribute('stroke-width', '1.75');
+    svg.appendChild(tri);
+  }
+  return svg;
+}
+
+function mustGet<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing required element #${id}`);
+  return node as T;
+}
+
+export function bootstrapMainApp(): void {
+  const policy = new NetworkPolicy();
+  const session = new PrivateSessionManager();
+
+  const signOutBtn = mustGet<HTMLButtonElement>('sign-out-btn');
+  const verdictRow = mustGet<HTMLElement>('verdict-row');
+  const verdictIndicator = mustGet<HTMLElement>('verdict-indicator');
+  const verdictFigure = mustGet<HTMLElement>('verdict-figure');
+  const verdictSpare = mustGet<HTMLElement>('verdict-spare');
+  const precheckBrief = mustGet<HTMLElement>('precheck-brief');
+  const metricsLine = mustGet<HTMLElement>('metrics-line');
+  const metricPrivate = mustGet<HTMLElement>('metric-private');
+  const metricQuoteLabel = mustGet<HTMLElement>('metric-quote-label');
+  const metricQuote = mustGet<HTMLElement>('metric-quote');
+  const targetInput = mustGet<HTMLInputElement>('target-input');
+  const resetTargetBtn = mustGet<HTMLButtonElement>('reset-target-btn');
+  const sublineNote = mustGet<HTMLElement>('subline-note');
+  const rulerStage = mustGet<HTMLElement>('ruler-stage');
+  const rulerSvgHost = mustGet<HTMLElement>('ruler-svg-host');
+  const targetSlider = mustGet<HTMLInputElement>('target-slider');
+  const loupePanel = mustGet<HTMLElement>('loupe-panel');
+  const loupeCaption = mustGet<HTMLElement>('loupe-caption');
+  const loupeSvgHost = mustGet<HTMLElement>('loupe-svg-host');
+  const liveAnnouncer = mustGet<HTMLElement>('live-announcer');
+  const primaryActionBtn = mustGet<HTMLButtonElement>('primary-action-btn');
+  const evidenceFacts = mustGet<HTMLElement>('evidence-facts');
+  const evidencePrivacy = document.querySelector<HTMLElement>('.evidence-privacy');
+  const proofPanel = mustGet<HTMLElement>('proof-panel');
+
+  const state: AppState = {
+    phase: 'idle',
+    loadingStep: '',
+    catalog: null,
+    balance: null,
+    balanceError: null,
+    simulation: null,
+    simulationError: null,
+    quote: null,
+    quoteError: null,
+    advancedProbe: null,
+    basicProbe: null,
+    activeQuoteMode: 'public',
+    confidentialUnavailable: false,
+    targetAtomic: null,
+    initialSuggestedTarget: null,
+    userHasEditedTarget: false,
+    inputRaw: '',
+    inputError: null,
+    axisMaxAtomic: computeNiceAxisMax(pow10(CANONICAL_DECIMALS)),
+    isDragging: false,
+    proofOpen: false,
+    retryBlockedUntilMs: 0,
+    freshness: null,
+  };
+
+  let activeFlowController: AbortController | null = null;
+  let lastCommittedTarget: bigint | null = null;
+  let lastCompositionEndAt: number | null = null;
+  let freshnessTimer: number | null = null;
+
+  const getDecimals = (): number => state.catalog?.usdc.decimals ?? CANONICAL_DECIMALS;
+
+  const computeFreshnessNow = (nowMs: number = Date.now()): FreshnessStatus | null => {
+    if (!state.quote || !state.balance) return null;
+    return evaluateFreshness(
+      {
+        quoteTimestampMs: state.quote.timestampMs,
+        quoteObservedAtMs: state.quote.observedAtMs,
+        balanceObservedAtMs: state.balance.observedAtMs,
+        requestDeadlineMs: state.quote.requestDeadlineMs,
+        sessionExpiresAtMs: state.balance.sessionExpiresAtMs,
+      },
+      nowMs,
+    );
+  };
+
+  const announcePolite = (decision: CoverDecision): void => {
+    if (decision.status === 'shortfall') {
+      liveAnnouncer.textContent = `${decision.headline}. ${decision.subline}`;
+    } else if (decision.status === 'lot_covers_target') {
+      const spare = decision.diffDisplay ? `${decision.diffDisplay.display} spare. ` : '';
+      liveAnnouncer.textContent = `${decision.headline}. ${spare}${decision.subline}`;
+    } else {
+      liveAnnouncer.textContent = `${decision.headline}. ${decision.subline}`;
+    }
+  };
+
+  const expandAxisIfNeeded = (): void => {
+    const decimals = getDecimals();
+    const C =
+      state.balance !== null && state.quote !== null
+        ? state.balance.availableAtomic + state.quote.minAmountOutAtomic
+        : state.quote?.minAmountOutAtomic ?? 0n;
+    const T = state.targetAtomic ?? 0n;
+    const maxVal = C > T ? C : T;
+    if (maxVal > 0n && (maxVal > state.axisMaxAtomic || state.axisMaxAtomic === 0n)) {
+      state.axisMaxAtomic = computeNiceAxisMax(maxVal, decimals);
+    }
+  };
+
+  const applyTargetValue = (
+    nextAtomic: bigint,
+    options: { commit: boolean; fromReset?: boolean; keepAxisFixed?: boolean },
+  ): void => {
+    const decimals = getDecimals();
+    const minVal = centUnit(decimals);
+    const maxVal = maxTargetAtomic(decimals);
+    const clamped = nextAtomic < minVal ? minVal : nextAtomic > maxVal ? maxVal : nextAtomic;
+
+    state.targetAtomic = clamped;
+    state.inputRaw = formatCentEditable(clamped, decimals);
+    state.inputError = null;
+    state.userHasEditedTarget = !options.fromReset;
+
+    if (!options.keepAxisFixed) {
+      expandAxisIfNeeded();
+    }
+    if (options.commit) {
+      lastCommittedTarget = clamped;
+    }
+
+    render();
+
+    if (options.commit) {
+      const decision = computeDecision();
+      announcePolite(decision);
+    }
+  };
+
+  const rulerView = new CalibratedRulerView(
+    rulerStage,
+    rulerSvgHost,
+    loupePanel,
+    loupeCaption,
+    loupeSvgHost,
+    {
+      onDragStart: () => {
+        state.isDragging = true;
+      },
+      onTargetPreview: (nextAtomic) => {
+        applyTargetValue(nextAtomic, { commit: false, keepAxisFixed: true });
+      },
+      onTargetCommit: (finalAtomic) => {
+        state.isDragging = false;
+        applyTargetValue(finalAtomic, { commit: true, keepAxisFixed: false });
+      },
+    },
+  );
+
+  const computeDecision = (): CoverDecision => {
+    state.freshness = computeFreshnessNow();
+    return evaluateCover({
+      privateBalanceAtomic: state.balance ? state.balance.availableAtomic : null,
+      quoteMinOutAtomic: state.quote ? state.quote.minAmountOutAtomic : null,
+      targetAtomic: state.inputError ? null : state.targetAtomic,
+      decimals: getDecimals(),
+      freshness: state.freshness,
+      confidentialUnavailable: state.confidentialUnavailable,
+    });
+  };
+
+  const buildEvidenceFactsLine = (): string => {
+    if (state.phase === 'idle') {
+      return 'No network call made yet';
+    }
+    if (state.phase === 'loading') {
+      return state.loadingStep || 'Checking one lot…';
+    }
+    const parts: string[] = [];
+    if (state.balance) {
+      parts.push('Private balance read');
+    } else if (state.balanceError) {
+      parts.push('Private balance unavailable');
+    }
+    if (state.quote) {
+      const modeName = state.quote.confidentiality === 'public' ? 'Public quote signed' : `${state.quote.confidentiality} quote signed`;
+      parts.push(modeName);
+    } else if (state.confidentialUnavailable) {
+      parts.push('Confidential quote unavailable');
+    } else if (state.quoteError) {
+      parts.push('Quote unavailable');
+    }
+    if (state.advancedProbe) {
+      if (state.advancedProbe.kind === 'partner_access_required') {
+        parts.push('Advanced access 401');
+      } else if (state.advancedProbe.kind === 'verified_quote') {
+        parts.push('Advanced quote signed');
+      } else if (state.advancedProbe.httpStatus) {
+        parts.push(`Advanced access HTTP ${state.advancedProbe.httpStatus}`);
+      } else {
+        parts.push('Advanced access error');
+      }
+    }
+    return parts.join(' · ') || 'Check incomplete';
+  };
+
+  const render = (): void => {
+    const decimals = getDecimals();
+    const hasSession = session.isAuthenticated() || state.balance !== null;
+    signOutBtn.hidden = !hasSession;
+
+    if (state.phase === 'idle') {
+      precheckBrief.hidden = false;
+      metricsLine.hidden = true;
+      rulerStage.hidden = true;
+      proofPanel.hidden = true;
+      verdictRow.setAttribute('data-state', 'idle');
+      verdictIndicator.replaceChildren();
+      verdictFigure.textContent = 'Ready to check one lot';
+      verdictSpare.hidden = true;
+      sublineNote.textContent = '';
+      sublineNote.setAttribute('data-tone', 'neutral');
+      primaryActionBtn.textContent = 'Check one lot';
+      primaryActionBtn.disabled = false;
+      primaryActionBtn.setAttribute('aria-expanded', 'false');
+      primaryActionBtn.removeAttribute('aria-busy');
+      evidenceFacts.textContent = buildEvidenceFactsLine();
+    if (evidencePrivacy) {
+      evidencePrivacy.textContent = state.userHasEditedTarget
+        ? `Target stays in this tab (${policy.getRequestsSinceSnapshot()} edit requests)`
+        : 'Target stays in this tab';
+    }
+      return;
+    }
+
+    if (state.phase === 'loading') {
+      precheckBrief.hidden = state.quote === null && state.balance === null;
+      primaryActionBtn.textContent = state.quote ? 'Refreshing quote…' : 'Checking one lot…';
+      primaryActionBtn.disabled = true;
+      primaryActionBtn.setAttribute('aria-busy', 'true');
+      evidenceFacts.textContent = buildEvidenceFactsLine();
+    if (evidencePrivacy) {
+      evidencePrivacy.textContent = state.userHasEditedTarget
+        ? `Target stays in this tab (${policy.getRequestsSinceSnapshot()} edit requests)`
+        : 'Target stays in this tab';
+    }
+      return;
+    }
+
+    precheckBrief.hidden = true;
+    metricsLine.hidden = false;
+
+    const decision = computeDecision();
+    const isStale = decision.status === 'stale';
+    const isCovered =
+      decision.status === 'lot_covers_target' || decision.status === 'already_covered';
+    const isShortfall = decision.status === 'shortfall';
+
+    // Verdict row
+    if (isCovered) {
+      verdictRow.setAttribute('data-state', 'covered');
+      const icon = makeIndicatorSvg('covered');
+      verdictIndicator.replaceChildren(...(icon ? [icon] : []));
+      verdictFigure.textContent = decision.headline;
+      if (decision.status === 'lot_covers_target' && decision.diffDisplay && decision.deltaAtomic !== 0n) {
+        verdictSpare.hidden = false;
+        verdictSpare.textContent = `${decision.diffDisplay.display} spare`;
+      } else {
+        verdictSpare.hidden = true;
+      }
+    } else if (isShortfall) {
+      verdictRow.setAttribute('data-state', 'shortfall');
+      const icon = makeIndicatorSvg('shortfall');
+      verdictIndicator.replaceChildren(...(icon ? [icon] : []));
+      verdictFigure.textContent = decision.headline;
+      verdictSpare.hidden = true;
+    } else {
+      verdictRow.setAttribute('data-state', 'warning');
+      const icon = makeIndicatorSvg('warning');
+      verdictIndicator.replaceChildren(...(icon ? [icon] : []));
+      verdictFigure.textContent = decision.headline;
+      verdictSpare.hidden = true;
+    }
+
+    // Compact context metrics
+    metricPrivate.textContent = state.balance
+      ? `${formatCompactFigure(state.balance.availableAtomic, decimals, { maxDecimals: 4 })} USDC`
+      : 'Unavailable';
+
+    const quoteLabelText =
+      state.quote?.confidentiality === 'advanced'
+        ? 'Advanced minimum'
+        : state.quote?.confidentiality === 'basic'
+          ? 'Basic minimum'
+          : 'Public minimum';
+    metricQuoteLabel.textContent = quoteLabelText;
+    metricQuote.textContent = state.quote
+      ? formatCompactFigure(state.quote.minAmountOutAtomic, decimals, { maxDecimals: 4 })
+      : 'Unavailable';
+
+    // Target input synchronization (preserve active focus text when invalid)
+    if (document.activeElement !== targetInput || !state.inputError) {
+      targetInput.value = state.inputRaw;
+    }
+    targetInput.setAttribute('aria-invalid', state.inputError ? 'true' : 'false');
+    targetInput.disabled = isStale || state.confidentialUnavailable || state.quote === null;
+
+    // Reset button visibility
+    const showReset =
+      state.initialSuggestedTarget !== null &&
+      state.targetAtomic !== state.initialSuggestedTarget &&
+      !targetInput.disabled;
+    resetTargetBtn.hidden = !showReset;
+
+    // Subline note (1-line cause / validation)
+    if (state.inputError) {
+      sublineNote.textContent = state.inputError;
+      sublineNote.setAttribute('data-tone', 'error');
+    } else if (state.phase === 'error' && state.quoteError) {
+      sublineNote.textContent = state.quoteError;
+      sublineNote.setAttribute('data-tone', 'error');
+    } else if (decision.privateBalanceChangesResult) {
+      sublineNote.textContent = decision.subline;
+      sublineNote.setAttribute('data-tone', 'covered');
+    } else {
+      sublineNote.textContent = decision.subline;
+      sublineNote.setAttribute('data-tone', isShortfall ? 'neutral' : 'neutral');
+    }
+
+    // Ruler & Slider
+    const hasVisualQuote = state.quote !== null && !state.confidentialUnavailable;
+    rulerStage.hidden = !hasVisualQuote;
+    if (hasVisualQuote) {
+      const u = centUnit(decimals);
+      const maxSliderUsdc = Number(state.axisMaxAtomic / u) / 100;
+      const curUsdc = state.targetAtomic !== null ? Number(state.targetAtomic / u) / 100 : 0.01;
+      targetSlider.min = '0.01';
+      targetSlider.max = Math.max(1, maxSliderUsdc).toFixed(2);
+      targetSlider.step = '0.01';
+      targetSlider.value = Math.min(Math.max(0.01, curUsdc), Math.max(1, maxSliderUsdc)).toFixed(2);
+      targetSlider.disabled = targetInput.disabled;
+      targetSlider.setAttribute(
+        'aria-valuetext',
+        `${state.targetAtomic !== null ? formatCentEditable(state.targetAtomic, decimals) : 'invalid'} USDC`,
+      );
+
+      rulerView.render({
+        decision,
+        axisMaxAtomic: state.axisMaxAtomic,
+        quoteLabel: quoteLabelText,
+        decimals,
+        isDragging: state.isDragging,
+      });
+    }
+
+    // Primary CTA button (single button per spec §4 line 120)
+    primaryActionBtn.removeAttribute('aria-busy');
+    const now = Date.now();
+    const retryWaitSec =
+      state.retryBlockedUntilMs > now ? Math.ceil((state.retryBlockedUntilMs - now) / 1000) : 0;
+
+    if (retryWaitSec > 0 && (isStale || state.quote === null)) {
+      primaryActionBtn.textContent = `Retry in ${retryWaitSec}s`;
+      primaryActionBtn.disabled = true;
+      primaryActionBtn.setAttribute('aria-expanded', 'false');
+    } else if (isStale || state.quote === null) {
+      primaryActionBtn.textContent = 'Refresh quote';
+      primaryActionBtn.disabled = false;
+      primaryActionBtn.setAttribute('aria-expanded', 'false');
+    } else {
+      primaryActionBtn.textContent = state.proofOpen ? 'Hide proof' : 'Inspect proof';
+      primaryActionBtn.disabled = false;
+      primaryActionBtn.setAttribute('aria-expanded', state.proofOpen ? 'true' : 'false');
+    }
+
+    evidenceFacts.textContent = buildEvidenceFactsLine();
+    if (evidencePrivacy) {
+      evidencePrivacy.textContent = state.userHasEditedTarget
+        ? `Target stays in this tab (${policy.getRequestsSinceSnapshot()} edit requests)`
+        : 'Target stays in this tab';
+    }
+
+    // Inline Proof Panel
+    proofPanel.hidden = !state.proofOpen;
+    if (state.proofOpen) {
+      renderProofPanel(
+        proofPanel,
+        {
+          balance: state.balance,
+          balanceError: state.balanceError,
+          simulation: state.simulation,
+          simulationError: state.simulationError,
+          quote: state.quote,
+          quoteError: state.quoteError,
+          advancedProbe: state.advancedProbe,
+          basicProbe: state.basicProbe,
+          catalog: state.catalog,
+          decision,
+          freshness: state.freshness,
+          targetEditNetworkRequests: policy.getRequestsSinceSnapshot(),
+          isPartnerPage: false,
+          activeQuoteMode: state.activeQuoteMode,
+        },
+        {
+          onCheckBasicAccess: () => {
+            void runBasicAccessProbe();
+          },
+          onSwitchQuoteMode: (mode) => {
+            void switchQuoteMode(mode);
+          },
+          onConnectWallet: () => {
+            void runOneLotCheck({ useWallet: true });
+          },
+          onCopyAnonymousSummary: async (summaryText) => {
+            try {
+              await navigator.clipboard.writeText(summaryText);
+              return true;
+            } catch {
+              return false;
+            }
+          },
+        },
+      );
+    }
+  };
+
+  const startFreshnessTicker = (): void => {
+    if (freshnessTimer !== null) {
+      window.clearInterval(freshnessTimer);
+    }
+    freshnessTimer = window.setInterval(() => {
+      if (state.phase === 'ready' && state.quote && state.balance) {
+        const next = computeFreshnessNow();
+        if (next && (!next.fresh || state.proofOpen)) {
+          render();
+        }
+      }
+    }, 1000);
+  };
+
+  const wipeAllState = (): void => {
+    if (activeFlowController) {
+      activeFlowController.abort();
+      activeFlowController = null;
+    }
+    policy.bumpGeneration();
+    session.wipe();
+    if (freshnessTimer !== null) {
+      window.clearInterval(freshnessTimer);
+      freshnessTimer = null;
+    }
+
+    state.phase = 'idle';
+    state.loadingStep = '';
+    state.balance = null;
+    state.balanceError = null;
+    state.simulation = null;
+    state.simulationError = null;
+    state.quote = null;
+    state.quoteError = null;
+    state.advancedProbe = null;
+    state.basicProbe = null;
+    state.activeQuoteMode = 'public';
+    state.confidentialUnavailable = false;
+    state.targetAtomic = null;
+    state.initialSuggestedTarget = null;
+    state.userHasEditedTarget = false;
+    state.inputRaw = '';
+    state.inputError = null;
+    state.proofOpen = false;
+    state.freshness = null;
+    lastCommittedTarget = null;
+    render();
+  };
+
+  const runBasicAccessProbe = async (): Promise<void> => {
+    if (!state.catalog) return;
+    const gen = policy.getGeneration();
+    const controller = new AbortController();
+    const probe = await probeConfidentialAccess({
+      policy,
+      originAsset: state.catalog.bnb.assetId,
+      destinationAsset: state.catalog.usdc.assetId,
+      level: 'basic',
+      signal: controller.signal,
+    });
+    if (policy.getGeneration() !== gen) return;
+    state.basicProbe = probe;
+    policy.markSnapshotRequestBaseline();
+    render();
+  };
+
+  const switchQuoteMode = async (mode: 'public' | 'advanced'): Promise<void> => {
+    if (!state.catalog) return;
+    const gen = policy.getGeneration();
+    state.activeQuoteMode = mode;
+
+    if (mode === 'advanced') {
+      // Spec §2 line 37 + T48: deactivate prior public Q; never auto-fallback on failure
+      state.quote = null;
+      state.confidentialUnavailable = false;
+      state.phase = 'loading';
+      state.loadingStep = 'Requesting confidential dry quote…';
+      render();
+
+      const probe = await probeConfidentialAccess({
+        policy,
+        originAsset: state.catalog.bnb.assetId,
+        destinationAsset: state.catalog.usdc.assetId,
+        level: 'advanced',
+      });
+      if (policy.getGeneration() !== gen) return;
+
+      state.advancedProbe = probe;
+      if (probe.kind === 'verified_quote') {
+        state.quote = probe.quote;
+        state.confidentialUnavailable = false;
+        state.phase = 'ready';
+      } else {
+        state.quote = null;
+        state.confidentialUnavailable = true;
+        state.quoteError = probe.summary;
+        state.phase = 'ready';
+      }
+      policy.markSnapshotRequestBaseline();
+      render();
+      return;
+    }
+
+    // Explicit return to public quote requires a fresh verified quote
+    state.confidentialUnavailable = false;
+    await runOneLotCheck({ useWallet: session.getMode() === 'wallet' });
+  };
+
+  const runOneLotCheck = async (options: { useWallet?: boolean } = {}): Promise<void> => {
+    if (activeFlowController) {
+      activeFlowController.abort();
+    }
+    const flowController = new AbortController();
+    activeFlowController = flowController;
+
+    const totalTimer = window.setTimeout(() => {
+      flowController.abort();
+    }, TOTAL_FLOW_TIMEOUT_MS);
+
+    const flowGen = policy.bumpGeneration();
+    state.phase = 'loading';
+    state.loadingStep = 'Reading BSC token catalog and contract salt…';
+    state.balanceError = null;
+    state.simulationError = null;
+    state.quoteError = null;
+    state.confidentialUnavailable = false;
+    state.activeQuoteMode = 'public';
+    render();
+
+    try {
+      // Step 1: Verified tokens catalog & live intents.near salt
+      const [catalog, saltInfo] = await Promise.all([
+        fetchVerifiedTokens(policy, flowController.signal),
+        fetchIntentsSalt(policy, flowController.signal),
+      ]);
+      if (policy.getGeneration() !== flowGen) return;
+      state.catalog = catalog;
+
+      // Step 2: Independent Key A public simulation, Independent Key B auth->refresh->balances, Public Quote, Advanced 401 Probe
+      state.loadingStep = 'Authenticating session, simulating empty intent, and verifying public quote…';
+      render();
+
+      const runBalanceLane = async (): Promise<void> => {
+        try {
+          if (options.useWallet) {
+            if (!window.ethereum) {
+              throw new Error('No injected EVM wallet found in this browser.');
+            }
+            session.wipe();
+            await session.authenticateWallet(
+              policy,
+              window.ethereum,
+              saltInfo.currentSalt,
+              flowController.signal,
+            );
+          } else if (!session.isAuthenticated() || session.getMode() !== 'ephemeral') {
+            session.wipe();
+            await session.authenticateEphemeral(
+              policy,
+              saltInfo.currentSalt,
+              flowController.signal,
+            );
+          }
+          const bal = await session.fetchPrivateBalance(
+            policy,
+            catalog.usdc.assetId,
+            flowController.signal,
+          );
+          if (policy.getGeneration() !== flowGen) return;
+          state.balance = bal;
+          state.balanceError = null;
+        } catch (err) {
+          if (policy.getGeneration() !== flowGen) return;
+          state.balance = null;
+          if (err instanceof PolicyError && err.kind === 'rate_limited_429' && err.retryAfterSeconds) {
+            state.retryBlockedUntilMs = Date.now() + err.retryAfterSeconds * 1000;
+          }
+          state.balanceError =
+            err instanceof SessionError || err instanceof PolicyError || err instanceof Error
+              ? err.message
+              : 'Balance unavailable. Reconnect to check coverage.';
+        }
+      };
+
+      const runSimulationLane = async (): Promise<void> => {
+        try {
+          const sim = await simulateEmptyIntentWithKeyA(
+            policy,
+            saltInfo.currentSalt,
+            flowController.signal,
+          );
+          if (policy.getGeneration() !== flowGen) return;
+          state.simulation = sim;
+          state.simulationError = null;
+        } catch (err) {
+          if (policy.getGeneration() !== flowGen) return;
+          state.simulation = null;
+          state.simulationError =
+            err instanceof Error ? err.message : 'Empty intent simulation failed.';
+        }
+      };
+
+      const runQuoteLane = async (): Promise<void> => {
+        try {
+          const quote = await requestVerifiedQuote({
+            policy,
+            originAsset: catalog.bnb.assetId,
+            destinationAsset: catalog.usdc.assetId,
+            confidentiality: 'public',
+            signal: flowController.signal,
+          });
+          if (policy.getGeneration() !== flowGen) return;
+          state.quote = quote;
+          state.quoteError = null;
+        } catch (err) {
+          if (policy.getGeneration() !== flowGen) return;
+          state.quote = null;
+          if (err instanceof PolicyError && err.kind === 'rate_limited_429' && err.retryAfterSeconds) {
+            state.retryBlockedUntilMs = Date.now() + err.retryAfterSeconds * 1000;
+          }
+          state.quoteError =
+            err instanceof Error ? err.message : 'Signed public quote could not be verified.';
+        }
+      };
+
+      const runAdvancedProbeLane = async (): Promise<void> => {
+        const probe = await probeConfidentialAccess({
+          policy,
+          originAsset: catalog.bnb.assetId,
+          destinationAsset: catalog.usdc.assetId,
+          level: 'advanced',
+          signal: flowController.signal,
+        });
+        if (policy.getGeneration() !== flowGen) return;
+        state.advancedProbe = probe;
+      };
+
+      await Promise.all([
+        runBalanceLane(),
+        runSimulationLane(),
+        runQuoteLane(),
+        runAdvancedProbeLane(),
+      ]);
+
+      if (policy.getGeneration() !== flowGen) return;
+
+      // Baseline outbound request count so subsequent target adjustments prove 0 network requests
+      policy.markSnapshotRequestBaseline();
+
+      // Compute suggested K+u target ONLY on first valid snapshot (preserve user-edited T on refresh!)
+      const decimals = catalog.usdc.decimals;
+      const combined =
+        state.balance !== null && state.quote !== null
+          ? state.balance.availableAtomic + state.quote.minAmountOutAtomic
+          : state.quote?.minAmountOutAtomic ?? null;
+
+      if (combined !== null) {
+        const suggested = computeInitialSuggestedTarget(combined, decimals);
+        if (state.initialSuggestedTarget === null) {
+          state.initialSuggestedTarget = suggested;
+        }
+        if (!state.userHasEditedTarget && state.targetAtomic === null && suggested !== null) {
+          state.targetAtomic = suggested;
+          state.inputRaw = formatCentEditable(suggested, decimals);
+          lastCommittedTarget = suggested;
+        }
+        const maxRef =
+          state.targetAtomic !== null && state.targetAtomic > combined
+            ? state.targetAtomic
+            : combined;
+        state.axisMaxAtomic = computeNiceAxisMax(maxRef, decimals);
+      }
+
+      state.phase = state.quote ? 'ready' : 'error';
+      startFreshnessTicker();
+      render();
+      announcePolite(computeDecision());
+    } catch (err) {
+      if (policy.getGeneration() !== flowGen) return;
+      if (err instanceof PolicyError && err.kind === 'rate_limited_429' && err.retryAfterSeconds) {
+        state.retryBlockedUntilMs = Date.now() + err.retryAfterSeconds * 1000;
+      }
+      state.quoteError =
+        err instanceof Error ? err.message : 'Unable to complete verification check.';
+      state.phase = 'error';
+      render();
+    } finally {
+      window.clearTimeout(totalTimer);
+      if (activeFlowController === flowController) {
+        activeFlowController = null;
+      }
+    }
+  };
+
+  // --- Event wiring ---
+
+  primaryActionBtn.addEventListener('click', () => {
+    if (state.phase === 'idle' || state.phase === 'error' || state.quote === null) {
+      void runOneLotCheck({ useWallet: false });
+      return;
+    }
+    const fresh = computeFreshnessNow();
+    if (fresh && !fresh.fresh) {
+      void runOneLotCheck({ useWallet: session.getMode() === 'wallet' });
+      return;
+    }
+    state.proofOpen = !state.proofOpen;
+    render();
+  });
+
+  signOutBtn.addEventListener('click', () => {
+    wipeAllState();
+  });
+
+  resetTargetBtn.addEventListener('click', () => {
+    if (state.initialSuggestedTarget !== null) {
+      applyTargetValue(state.initialSuggestedTarget, {
+        commit: true,
+        fromReset: true,
+        keepAxisFixed: false,
+      });
+    }
+  });
+
+  // IME-safe numeric target input (spec §2, §4 & T03-T05, T55)
+  targetInput.addEventListener('compositionend', (event) => {
+    lastCompositionEndAt = event.timeStamp;
+  });
+
+  targetInput.addEventListener('input', () => {
+    state.inputRaw = targetInput.value;
+    state.userHasEditedTarget = true;
+    const parsed = parseTargetUsdc(targetInput.value, getDecimals());
+    if (!parsed.ok) {
+      state.inputError = parsed.message;
+      render();
+      return;
+    }
+    state.inputError = null;
+    state.targetAtomic = parsed.atomic;
+    expandAxisIfNeeded();
+    render();
+  });
+
+  targetInput.addEventListener('keydown', (event: KeyboardEvent) => {
+    // IME composition guard (including Safari keyCode === 229 & compositionend timestamp window)
+    if (
+      event.isComposing ||
+      event.keyCode === 229 ||
+      (lastCompositionEndAt !== null && Math.abs(event.timeStamp - lastCompositionEndAt) < 50)
+    ) {
+      return;
+    }
+
+    const decimals = getDecimals();
+    const u = centUnit(decimals);
+    const step = event.shiftKey ? 100n * u : u;
+
+    if (event.key === 'ArrowUp' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      const base = state.targetAtomic ?? lastCommittedTarget ?? u;
+      applyTargetValue(base + step, { commit: true });
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      const base = state.targetAtomic ?? lastCommittedTarget ?? u;
+      const next = base > step ? base - step : u;
+      applyTargetValue(next, { commit: true });
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      const parsed = parseTargetUsdc(targetInput.value, decimals);
+      if (parsed.ok) {
+        applyTargetValue(parsed.atomic, { commit: true });
+      } else {
+        state.inputError = parsed.message;
+        render();
+      }
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      if (lastCommittedTarget !== null) {
+        applyTargetValue(lastCommittedTarget, { commit: false });
+      }
+    }
+  });
+
+  // Synced range slider (live preview on input, polite announce only on change/release)
+  targetSlider.addEventListener('input', () => {
+    const parsed = parseTargetUsdc(targetSlider.value, getDecimals());
+    if (parsed.ok) {
+      applyTargetValue(parsed.atomic, { commit: false, keepAxisFixed: true });
+    }
+  });
+
+  targetSlider.addEventListener('change', () => {
+    const parsed = parseTargetUsdc(targetSlider.value, getDecimals());
+    if (parsed.ok) {
+      applyTargetValue(parsed.atomic, { commit: true, keepAxisFixed: false });
+    }
+  });
+
+  // Lifecycle guards (spec §2 line 36, §5 line 166, T58)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      // Wipe real wallet sessions immediately when tab hides
+      if (session.getMode() === 'wallet') {
+        wipeAllState();
+      }
+    } else if (document.visibilityState === 'visible') {
+      // Re-evaluate 90s freshness immediately on tab return
+      if (state.phase === 'ready') {
+        render();
+      }
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    wipeAllState();
+  });
+
+  // MetaMask account/chain change hygiene (T58)
+  if (window.ethereum?.on) {
+    window.ethereum.on('accountsChanged', () => {
+      if (session.getMode() === 'wallet') {
+        wipeAllState();
+      }
+    });
+    window.ethereum.on('chainChanged', () => {
+      if (session.getMode() === 'wallet') {
+        wipeAllState();
+      }
+    });
+  }
+
+  render();
+}
+
+bootstrapMainApp();

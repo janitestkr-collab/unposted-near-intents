@@ -1,0 +1,24 @@
+{
+  "name": "unposted",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/unit/*.test.ts",
+    "build": "vite build && node scripts/check-bundle.mjs",
+    "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
+    "smoke:live": "node scripts/smoke-live.ts",
+    "test:e2e": "node tests/browser/e2e.mjs"
+  },
+  "dependencies": {
+    "@defuse-protocol/one-click-sdk-typescript": "0.1.26"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "5.8.3",
+    "vite": "6.3.5"
+  }
+}

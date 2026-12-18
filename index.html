@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Unposted checks whether a private USDC balance plus one fixed 0.1 BNB lot covers a reserve target without disclosing the target."
+    />
+    <title>Unposted: Reserve Coverage Check</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="./src/styles/app.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <span class="wordmark">Unposted</span>
+        <div class="header-meta">
+          <span class="pair-label">0.1 BNB &rarr; USDC on BNB Chain</span>
+          <button
+            type="button"
+            id="sign-out-btn"
+            class="text-action"
+            hidden
+          >
+            End session
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="app-main" class="stage-main">
+      <section class="instrument-group" aria-labelledby="hero-heading">
+        <h1 id="hero-heading" class="hero-question">Will one lot cover the reserve?</h1>
+
+        <div id="verdict-row" class="verdict-row" data-state="idle">
+          <span id="verdict-indicator" class="verdict-indicator" aria-hidden="true"></span>
+          <p id="verdict-figure" class="verdict-figure">Ready to check one lot</p>
+          <span id="verdict-spare" class="verdict-spare" hidden></span>
+        </div>
+
+        <div id="precheck-brief" class="precheck-brief">
+          <p class="precheck-lead">
+            Your target stays in this tab. The provider sees the fixed lot.
+          </p>
+          <p class="precheck-detail">
+            Clicking Check one lot sends only the fixed 0.1 BNB dry quote and test vector to 1Click, plus an independent empty-intent signature to FastNEAR.
+          </p>
+        </div>
+
+        <div id="metrics-line" class="metrics-line" hidden>
+          <span class="metric-pair">
+            <span>Private balance</span>
+            <strong id="metric-private" class="metric-value">0 USDC</strong>
+          </span>
+          <span class="metric-pair">
+            <span id="metric-quote-label">Public minimum</span>
+            <strong id="metric-quote" class="metric-value"></strong>
+          </span>
+          <span class="target-editor">
+            <label for="target-input" class="target-label">Target</label>
+            <input
+              id="target-input"
+              class="target-input"
+              type="text"
+              inputmode="decimal"
+              autocomplete="off"
+              spellcheck="false"
+              aria-describedby="subline-note"
+            />
+            <span class="target-unit">USDC</span>
+            <button
+              type="button"
+              id="reset-target-btn"
+              class="reset-btn"
+              hidden
+            >
+              Reset
+            </button>
+          </span>
+        </div>
+
+        <p id="subline-note" class="subline-note" data-tone="neutral"></p>
+
+        <div id="ruler-stage" class="ruler-stage" data-loupe="hidden" hidden>
+          <div class="ruler-main-wrap">
+            <div id="ruler-svg-host"></div>
+            <div class="slider-row">
+              <label for="target-slider" class="sr-only">Reserve target in USDC</label>
+              <input
+                id="target-slider"
+                class="ruler-range"
+                type="range"
+                min="0.01"
+                max="100"
+                step="0.01"
+                value="1"
+              />
+              <span class="slider-hint">Arrows ±0.01, Shift ±1, Esc revert</span>
+            </div>
+          </div>
+
+          <aside id="loupe-panel" class="loupe-panel" aria-label="Magnified endpoint detail" hidden>
+            <p id="loupe-caption" class="loupe-caption"></p>
+            <div id="loupe-svg-host"></div>
+          </aside>
+        </div>
+
+        <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+      </section>
+
+      <section class="action-group" aria-label="Verification actions and proof">
+        <div class="action-bar">
+          <button type="button" id="primary-action-btn" class="primary-btn">
+            Check one lot
+          </button>
+          <div class="evidence-line">
+            <span id="evidence-facts" class="evidence-facts">No network call made yet</span>
+            <span class="evidence-privacy">Target stays in this tab</span>
+          </div>
+        </div>
+
+        <div id="proof-panel" class="proof-panel" hidden></div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <p class="scope-text">
+        Scope: dry quote verification, ephemeral confidential balance read, and public empty-intent simulation only; no order is placed and no funds move.
+        Public-chain deposits and payouts remain visible on-chain, and confidential quotes require eligible partner access.
+      </p>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

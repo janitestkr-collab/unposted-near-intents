@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Isolated owner-only one-shot partner dry quote check for Unposted."
+    />
+    <title>Unposted: Partner Dry Check</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="../src/styles/app.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <span class="wordmark">Unposted Partner Check</span>
+        <div class="header-meta">
+          <span class="pair-label">0.1 BNB &rarr; USDC on BNB Chain</span>
+          <button
+            type="button"
+            id="partner-clear-btn"
+            class="text-action"
+            hidden
+          >
+            Clear session
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="partner-main" class="stage-main">
+      <section class="instrument-group" aria-labelledby="partner-heading">
+        <h1 id="partner-heading" class="hero-question">One-shot partner dry quote</h1>
+
+        <div id="verdict-row" class="verdict-row" data-state="idle">
+          <span id="verdict-indicator" class="verdict-indicator" aria-hidden="true"></span>
+          <p id="verdict-figure" class="verdict-figure">Paste key for one dry check</p>
+          <span id="verdict-spare" class="verdict-spare" hidden></span>
+        </div>
+
+        <div class="partner-controls">
+          <p class="risk-note">
+            This document runs isolated with zero shared storage, cookies, or opener messaging.
+            Browser extensions, developer tools, and OS clipboards can read pasted secrets. Do not use on a shared device.
+          </p>
+
+          <fieldset class="mode-group">
+            <legend class="sr-only">Confidentiality mode</legend>
+            <label class="mode-option">
+              <input
+                type="radio"
+                name="conf-mode"
+                value="basic"
+                class="mode-radio"
+                checked
+              />
+              <span>Basic confidential dry quote</span>
+            </label>
+            <label class="mode-option">
+              <input
+                type="radio"
+                name="conf-mode"
+                value="advanced"
+                class="mode-radio"
+              />
+              <span>Advanced confidential dry quote</span>
+            </label>
+          </fieldset>
+
+          <div class="partner-field-group">
+            <label for="partner-jwt-input" class="target-label">Partner JWT (X-API-Key, no Bearer prefix)</label>
+            <input
+              id="partner-jwt-input"
+              class="partner-input"
+              type="password"
+              autocomplete="off"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              placeholder="Paste eligible Partner JWT"
+            />
+          </div>
+        </div>
+
+        <div id="metrics-line" class="metrics-line" hidden>
+          <span class="metric-pair">
+            <span>Private balance</span>
+            <strong id="metric-private" class="metric-value">0 USDC</strong>
+          </span>
+          <span class="metric-pair">
+            <span id="metric-quote-label">Confidential minimum</span>
+            <strong id="metric-quote" class="metric-value"></strong>
+          </span>
+          <span class="target-editor">
+            <label for="target-input" class="target-label">Target</label>
+            <input
+              id="target-input"
+              class="target-input"
+              type="text"
+              inputmode="decimal"
+              autocomplete="off"
+              spellcheck="false"
+              aria-describedby="subline-note"
+            />
+            <span class="target-unit">USDC</span>
+            <button
+              type="button"
+              id="reset-target-btn"
+              class="reset-btn"
+              hidden
+            >
+              Reset
+            </button>
+          </span>
+        </div>
+
+        <p id="subline-note" class="subline-note" data-tone="neutral"></p>
+
+        <div id="ruler-stage" class="ruler-stage" data-loupe="hidden" hidden>
+          <div class="ruler-main-wrap">
+            <div id="ruler-svg-host"></div>
+            <div class="slider-row">
+              <label for="target-slider" class="sr-only">Reserve target in USDC</label>
+              <input
+                id="target-slider"
+                class="ruler-range"
+                type="range"
+                min="0.01"
+                max="100"
+                step="0.01"
+                value="1"
+              />
+            </div>
+          </div>
+
+          <aside id="loupe-panel" class="loupe-panel" aria-label="Magnified endpoint detail" hidden>
+            <p id="loupe-caption" class="loupe-caption"></p>
+            <div id="loupe-svg-host"></div>
+          </aside>
+        </div>
+
+        <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+      </section>
+
+      <section class="action-group" aria-label="Partner check actions">
+        <div class="action-bar">
+          <button type="button" id="partner-run-btn" class="primary-btn">
+            Run one dry quote
+          </button>
+          <button type="button" id="partner-inspect-btn" class="secondary-btn" hidden>
+            Inspect proof
+          </button>
+          <div class="evidence-line">
+            <span id="evidence-facts" class="evidence-facts">Key cleared immediately after one request</span>
+            <span class="evidence-privacy">Target stays in this tab</span>
+          </div>
+        </div>
+
+        <div id="proof-panel" class="proof-panel" hidden></div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <p class="scope-text">
+        Scope: isolated one-shot partner dry quote verification only; the pasted key is removed from the input immediately after the single request or tab hide.
+        Providing a key does not guarantee partner approval or allowlist status, and no order or fund movement is supported.
+      </p>
+    </footer>
+
+    <script type="module" src="/src/partner.ts"></script>
+  </body>
+</html>
