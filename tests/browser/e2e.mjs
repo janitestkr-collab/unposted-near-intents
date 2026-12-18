@@ -272,6 +272,130 @@ async function dispatchRealKey(cdp, { key, code, windowsVirtualKeyCode, modifier
   await new Promise((r) => setTimeout(r, 80));
 }
 
+async function inspectWipedSurface(cdp, options = {}) {
+  const forbiddenTokens = (options.forbiddenTokens || []).filter((t) => typeof t === 'string' && t.length > 0);
+  const isPartner = Boolean(options.isPartner);
+  return cdp.evalJs(`(() => {
+    const targetInput = document.getElementById('target-input');
+    const slider = document.getElementById('target-slider');
+    const proof = document.getElementById('proof-panel');
+    const rulerStage = document.getElementById('ruler-stage');
+    const rulerHost = document.getElementById('ruler-svg-host');
+    const loupePanel = document.getElementById('loupe-panel');
+    const loupeCaption = document.getElementById('loupe-caption');
+    const loupeHost = document.getElementById('loupe-svg-host');
+    const metricsLine = document.getElementById('metrics-line');
+    const metricPrivate = document.getElementById('metric-private');
+    const metricQuoteLabel = document.getElementById('metric-quote-label');
+    const metricQuote = document.getElementById('metric-quote');
+    const verdictSpare = document.getElementById('verdict-spare');
+    const sublineNote = document.getElementById('subline-note');
+    const liveAnnouncer = document.getElementById('live-announcer');
+    const resetBtn = document.getElementById('reset-target-btn');
+    const jwtInput = document.getElementById('partner-jwt-input');
+
+    const ariaParts = [];
+    const inputValues = [];
+    for (const el of document.querySelectorAll('*')) {
+      for (const attr of el.attributes) {
+        if (attr.name.startsWith('aria-')) {
+          ariaParts.push(attr.name + '=' + attr.value);
+        }
+      }
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        inputValues.push(el.id + ':' + el.value + '|' + el.defaultValue);
+      }
+    }
+    const bodyText = document.body?.textContent || '';
+    const bodyHtml = document.body?.innerHTML || '';
+    const ariaAll = ariaParts.join(' ');
+    const inputsAll = inputValues.join(' ');
+    const combined = bodyText + '\\n' + bodyHtml + '\\n' + ariaAll + '\\n' + inputsAll;
+    const forbidden = ${JSON.stringify(forbiddenTokens)};
+    const leaked = forbidden.filter((tok) => combined.includes(tok));
+
+    return {
+      targetValue: targetInput?.value,
+      targetDefaultValue: targetInput?.defaultValue,
+      targetValueAttr: targetInput?.getAttribute('value'),
+      targetAutocomplete: targetInput?.getAttribute('autocomplete'),
+      targetAriaInvalid: targetInput?.getAttribute('aria-invalid'),
+      sliderMin: slider?.min,
+      sliderMax: slider?.max,
+      sliderValue: slider?.value,
+      sliderDefaultValue: slider?.defaultValue,
+      sliderAriaValueNow: slider?.getAttribute('aria-valuenow'),
+      sliderAriaValueText: slider?.getAttribute('aria-valuetext'),
+      proofHidden: proof?.hidden,
+      proofChildCount: proof?.childElementCount,
+      proofHtmlLen: (proof?.innerHTML || '').length,
+      rulerHidden: rulerStage?.hidden,
+      rulerLoupeAttr: rulerStage?.getAttribute('data-loupe'),
+      rulerHostChildCount: rulerHost?.childElementCount,
+      loupeHidden: loupePanel?.hidden,
+      loupeCaption: loupeCaption?.textContent || '',
+      loupeHostChildCount: loupeHost?.childElementCount,
+      metricsHidden: metricsLine?.hidden,
+      metricPrivate: metricPrivate?.textContent || '',
+      metricQuoteLabel: metricQuoteLabel?.textContent || '',
+      metricQuote: metricQuote?.textContent || '',
+      verdictSpareHidden: verdictSpare?.hidden,
+      verdictSpare: verdictSpare?.textContent || '',
+      sublineNote: sublineNote?.textContent || '',
+      liveAnnouncer: liveAnnouncer?.textContent || '',
+      resetHidden: resetBtn?.hidden,
+      jwtValue: ${isPartner ? `jwtInput?.value ?? null` : `null`},
+      jwtDefaultValue: ${isPartner ? `jwtInput?.defaultValue ?? null` : `null`},
+      jwtValueAttr: ${isPartner ? `jwtInput?.getAttribute('value') ?? null` : `null`},
+      leaked,
+      cookies: document.cookie,
+      lsLen: localStorage.length,
+      ssLen: sessionStorage.length,
+    };
+  })()`);
+}
+
+function assertWipedClean(snapshot, label, options = {}) {
+  assert.equal(snapshot.targetValue, '', `${label}: #target-input.value must be empty`);
+  assert.equal(snapshot.targetDefaultValue, '', `${label}: #target-input.defaultValue must be empty`);
+  assert.equal(snapshot.targetValueAttr, null, `${label}: #target-input value attr must be absent`);
+  assert.equal(snapshot.targetAutocomplete, 'off', `${label}: #target-input autocomplete must be off`);
+  assert.equal(snapshot.targetAriaInvalid, 'false', `${label}: #target-input aria-invalid must be false`);
+  assert.equal(snapshot.sliderMin, '0.01', `${label}: #target-slider.min must be neutral`);
+  assert.equal(snapshot.sliderMax, '2.00', `${label}: #target-slider.max must be neutral`);
+  assert.equal(snapshot.sliderValue, '0.01', `${label}: #target-slider.value must be neutral`);
+  assert.equal(snapshot.sliderDefaultValue, '0.01', `${label}: #target-slider.defaultValue must be neutral`);
+  assert.equal(snapshot.sliderAriaValueNow, null, `${label}: #target-slider aria-valuenow must be removed`);
+  assert.equal(snapshot.sliderAriaValueText, null, `${label}: #target-slider aria-valuetext must be removed`);
+  assert.equal(snapshot.proofHidden, true, `${label}: #proof-panel must be hidden`);
+  assert.equal(snapshot.proofChildCount, 0, `${label}: #proof-panel.childElementCount must be 0`);
+  assert.equal(snapshot.proofHtmlLen, 0, `${label}: #proof-panel.innerHTML must be empty`);
+  assert.equal(snapshot.rulerHidden, true, `${label}: #ruler-stage must be hidden`);
+  assert.equal(snapshot.rulerLoupeAttr, 'hidden', `${label}: data-loupe must be hidden`);
+  assert.equal(snapshot.rulerHostChildCount, 0, `${label}: #ruler-svg-host must be empty`);
+  assert.equal(snapshot.loupeHidden, true, `${label}: #loupe-panel must be hidden`);
+  assert.equal(snapshot.loupeCaption, '', `${label}: #loupe-caption must be empty`);
+  assert.equal(snapshot.loupeHostChildCount, 0, `${label}: #loupe-svg-host must be empty`);
+  assert.equal(snapshot.metricsHidden, true, `${label}: #metrics-line must be hidden`);
+  assert.equal(snapshot.metricPrivate, '', `${label}: #metric-private must be blank`);
+  assert.equal(snapshot.metricQuoteLabel, '', `${label}: #metric-quote-label must be blank`);
+  assert.equal(snapshot.metricQuote, '', `${label}: #metric-quote must be blank`);
+  assert.equal(snapshot.verdictSpareHidden, true, `${label}: #verdict-spare must be hidden`);
+  assert.equal(snapshot.verdictSpare, '', `${label}: #verdict-spare must be blank`);
+  assert.equal(snapshot.sublineNote, '', `${label}: #subline-note must be blank`);
+  assert.equal(snapshot.liveAnnouncer, '', `${label}: #live-announcer must be blank`);
+  assert.equal(snapshot.resetHidden, true, `${label}: #reset-target-btn must be hidden`);
+  if (options.isPartner) {
+    assert.equal(snapshot.jwtValue, '', `${label}: #partner-jwt-input.value must be empty`);
+    assert.equal(snapshot.jwtDefaultValue, '', `${label}: #partner-jwt-input.defaultValue must be empty`);
+    assert.equal(snapshot.jwtValueAttr, null, `${label}: #partner-jwt-input value attr must be absent`);
+  }
+  assert.deepEqual(snapshot.leaked, [], `${label}: leaked prior session tokens: ${JSON.stringify(snapshot.leaked)}`);
+  assert.equal(snapshot.cookies, '', `${label}: cookies must be empty`);
+  assert.equal(snapshot.lsLen, 0, `${label}: localStorage must be empty`);
+  assert.equal(snapshot.ssLen, 0, `${label}: sessionStorage must be empty`);
+}
+
 async function main() {
   const { server, baseUrl } = await startStaticServer();
   const tempProfile = mkdtempSync(join(tmpdir(), 'unposted-cdp-'));
@@ -1325,28 +1449,207 @@ async function main() {
       5000,
     );
 
+    // --- 7e. R4 P1-1 / T58: Mid-flight delayed 401 Clear session leaves ZERO hidden DOM/control/proof residue ---
+    const r4MidFlightPrevQuote = await cdp.evalJs(`(() => {
+      const inp = document.getElementById('target-input');
+      inp.focus();
+      inp.value = '1234.56';
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      return {
+        quoteVal: document.getElementById('metric-quote')?.textContent?.trim() || '',
+        inputVal: inp.value,
+        sliderVal: document.getElementById('target-slider')?.value,
+        proofChildren: document.getElementById('proof-panel')?.childElementCount,
+        hasExactPrivate: (document.getElementById('proof-panel')?.textContent || '').includes('Exact private USDC'),
+      };
+    })()`);
+    assert.equal(r4MidFlightPrevQuote.inputVal, '1234.56');
+    assert.equal(r4MidFlightPrevQuote.sliderVal, '1234.56');
+    assert.ok(r4MidFlightPrevQuote.proofChildren > 0);
+    assert.equal(r4MidFlightPrevQuote.hasExactPrivate, true);
+
+    delayedMode = 'delayed-basic-abort';
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="basic"]').click()`);
+    await new Promise((r) => setTimeout(r, 145));
+    await cdp.evalJs(`document.getElementById('sign-out-btn').click()`);
+    // Wait past the 1s delayed synthetic 401 and resize to prove ResizeObserver cannot redraw stale figures
+    await new Promise((r) => setTimeout(r, 1250));
+    await setViewport(cdp, 1366, 768);
+    await setViewport(cdp, 1440, 900);
+
+    const midFlightWipeSnap = await inspectWipedSurface(cdp, {
+      forbiddenTokens: [
+        '1234.56',
+        '1,234.56',
+        'Exact private USDC',
+        '0.000000000000000000 USDC',
+        'Short by',
+        'Basic quote',
+        'Advanced quote',
+        'intents_executed',
+        r4MidFlightPrevQuote.quoteVal,
+      ],
+    });
+    assertWipedClean(midFlightWipeSnap, 'R4 P1-1 mid-flight delayed 401 Clear session');
+
     delayedFetchStopped = true;
     for (const id of delayedTimers) clearTimeout(id);
     delayedTimers.clear();
     cdp.off('Fetch.requestPaused', onDelayedDiagFetch);
     await cdp.send('Fetch.disable');
 
-    // End session wipe verification (L07)
+    // --- 7f. R4 P1-1 / T58: Direct Clear session (L07) + BFCache /partner/ -> history.back() + Fresh Check ---
     await setViewport(cdp, 1440, 900);
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(
+      cdp,
+      `document.getElementById('primary-action-btn')?.textContent?.trim() === 'Inspect proof' && !document.getElementById('ruler-stage').hidden`,
+      20000,
+    );
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(cdp, `!document.getElementById('proof-panel').hidden`, 5000);
+
+    const r4DirectPrev = await cdp.evalJs(`(() => {
+      const inp = document.getElementById('target-input');
+      inp.focus();
+      inp.value = '1234.56';
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      return {
+        quoteVal: document.getElementById('metric-quote')?.textContent?.trim() || '',
+        proofChildren: document.getElementById('proof-panel')?.childElementCount,
+      };
+    })()`);
+    assert.ok(r4DirectPrev.proofChildren > 0);
+
     await cdp.evalJs(`document.getElementById('sign-out-btn').click()`);
     await new Promise((r) => setTimeout(r, 150));
+    await setViewport(cdp, 1366, 768);
+    await setViewport(cdp, 1440, 900);
     const afterSignOut = await cdp.evalJs(`({
       btn: document.getElementById('primary-action-btn')?.textContent?.trim(),
       signOutHidden: document.getElementById('sign-out-btn')?.hidden,
-      cookies: document.cookie,
-      lsLen: localStorage.length,
-      ssLen: sessionStorage.length
     })`);
     assert.equal(afterSignOut.btn, 'Check one lot');
     assert.equal(afterSignOut.signOutHidden, true);
-    assert.equal(afterSignOut.cookies, '');
-    assert.equal(afterSignOut.lsLen, 0);
-    assert.equal(afterSignOut.ssLen, 0);
+    const directWipeSnap = await inspectWipedSurface(cdp, {
+      forbiddenTokens: [
+        '1234.56',
+        '1,234.56',
+        'Exact private USDC',
+        '0.000000000000000000 USDC',
+        'Short by',
+        'intents_executed',
+        r4DirectPrev.quoteVal,
+      ],
+    });
+    assertWipedClean(directWipeSnap, 'R4 P1-1 direct Clear session');
+
+    // BFCache round-trip: fresh Check one lot -> 1234.56 -> Inspect proof -> navigate /partner/ -> history.back()
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(
+      cdp,
+      `document.getElementById('primary-action-btn')?.textContent?.trim() === 'Inspect proof' && !document.getElementById('ruler-stage').hidden`,
+      20000,
+    );
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(cdp, `!document.getElementById('proof-panel').hidden`, 5000);
+
+    const bfPre = await cdp.evalJs(`(() => {
+      const inp = document.getElementById('target-input');
+      inp.focus();
+      inp.value = '1234.56';
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      window.__bfEvents = [];
+      window.addEventListener('pagehide', (e) => {
+        window.__bfEvents.push({
+          type: 'pagehide',
+          persisted: Boolean(e.persisted),
+          targetValAfter: document.getElementById('target-input')?.value,
+          proofChildrenAfter: document.getElementById('proof-panel')?.childElementCount,
+        });
+      });
+      window.addEventListener('pageshow', (e) => {
+        window.__bfEvents.push({
+          type: 'pageshow',
+          persisted: Boolean(e.persisted),
+          targetValAfter: document.getElementById('target-input')?.value,
+          proofChildrenAfter: document.getElementById('proof-panel')?.childElementCount,
+        });
+      });
+      return {
+        quoteVal: document.getElementById('metric-quote')?.textContent?.trim() || '',
+        inputVal: inp.value,
+        proofChildren: document.getElementById('proof-panel')?.childElementCount,
+      };
+    })()`);
+    assert.equal(bfPre.inputVal, '1234.56');
+    assert.ok(bfPre.proofChildren > 0);
+
+    // Same-tab navigation to /partner/ and history.back() to exercise real Chrome BFCache
+    await cdp.evalJs(`window.location.assign('/partner/')`);
+    await waitForCondition(
+      cdp,
+      `window.location.pathname === '/partner/' && document.readyState === 'complete' && !!document.getElementById('partner-main')`,
+      15000,
+    );
+    await cdp.evalJs(`window.history.back()`);
+    await waitForCondition(
+      cdp,
+      `window.location.pathname === '/' && !!document.getElementById('app-main')`,
+      15000,
+    );
+    await new Promise((r) => setTimeout(r, 200));
+    await setViewport(cdp, 1366, 768);
+    await setViewport(cdp, 1440, 900);
+
+    const bfEvents = await cdp.evalJs(`window.__bfEvents || []`);
+    assert.ok(
+      Array.isArray(bfEvents) && bfEvents.some((e) => e.type === 'pageshow' && e.persisted === true),
+      `R4 P1-1: Chrome history.back() must trigger BFCache pageshow.persisted===true (got ${JSON.stringify(bfEvents)})`,
+    );
+    const bfPageHide = bfEvents.find((e) => e.type === 'pagehide');
+    if (bfPageHide) {
+      assert.equal(bfPageHide.targetValAfter, '', 'R4 P1-1: pagehide must clear #target-input immediately');
+      assert.equal(bfPageHide.proofChildrenAfter, 0, 'R4 P1-1: pagehide must empty #proof-panel immediately');
+    }
+
+    const bfWipeSnap = await inspectWipedSurface(cdp, {
+      forbiddenTokens: [
+        '1234.56',
+        '1,234.56',
+        'Exact private USDC',
+        '0.000000000000000000 USDC',
+        'Short by',
+        'intents_executed',
+        bfPre.quoteVal,
+      ],
+    });
+    assertWipedClean(bfWipeSnap, 'R4 P1-1 Chrome BFCache history.back()');
+
+    // Fresh Check one lot + resize on BFCache-restored page renders cleanly
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(
+      cdp,
+      `document.getElementById('primary-action-btn')?.textContent?.trim() === 'Inspect proof' && !document.getElementById('ruler-stage').hidden`,
+      20000,
+    );
+    await setViewport(cdp, 1366, 768);
+    await setViewport(cdp, 1440, 900);
+    const freshAfterBf = await cdp.evalJs(`({
+      targetVal: document.getElementById('target-input')?.value,
+      sliderVal: document.getElementById('target-slider')?.value,
+      quoteVal: document.getElementById('metric-quote')?.textContent?.trim(),
+      hasRulerSvg: !!document.querySelector('#ruler-svg-host svg'),
+      hasLoupeSvg: !!document.querySelector('#loupe-svg-host svg'),
+    })`);
+    assert.ok(freshAfterBf.targetVal && freshAfterBf.targetVal !== '1234.56', 'Fresh check must compute new suggested target');
+    assert.equal(Number(freshAfterBf.sliderVal).toFixed(2), freshAfterBf.targetVal);
+    assert.ok(freshAfterBf.quoteVal && freshAfterBf.quoteVal.length > 0);
+    assert.equal(freshAfterBf.hasRulerSvg, true, 'Fresh check after wipe must rebuild main ruler SVG');
+    assert.equal(freshAfterBf.hasLoupeSvg, true, 'Fresh check after wipe + resize must rebuild loupe SVG');
 
     // --- 8. P1-6 Offline CDP Regression: HTTP 429 Retry-After=2 & 60s Fallback (No Auto-Refetch) ---
     await cdp.send('Fetch.enable', {
@@ -1623,6 +1926,84 @@ async function main() {
       7000,
     );
 
+    // R4 P1-1 / T58 on /partner/: Clear session (wipeAll), pagehide, and pageshow(persisted=true) leave zero DOM residue
+    await cdp.evalJs(`document.getElementById('partner-inspect-btn').click()`);
+    await waitForCondition(cdp, `!document.getElementById('proof-panel').hidden && document.getElementById('proof-panel').childElementCount > 0`, 5000);
+    const partnerPreWipe = await cdp.evalJs(`(() => {
+      const jwt = document.getElementById('partner-jwt-input');
+      jwt.value = 'eyJhbGciOiJIUzI1NiJ9.partner-secret-clear.sig';
+      return {
+        quoteVal: document.getElementById('metric-quote')?.textContent?.trim() || '',
+        targetVal: document.getElementById('target-input')?.value || '',
+      };
+    })()`);
+    await cdp.evalJs(`document.getElementById('partner-clear-btn').click()`);
+    await new Promise((r) => setTimeout(r, 150));
+    await setViewport(cdp, 1366, 768);
+    await setViewport(cdp, 1440, 900);
+    const partnerClearSnap = await inspectWipedSurface(cdp, {
+      isPartner: true,
+      forbiddenTokens: [
+        'partner-secret-clear',
+        'Exact private USDC',
+        '0.000000000000000000 USDC',
+        'intents_executed',
+        partnerPreWipe.targetVal,
+        partnerPreWipe.quoteVal,
+      ],
+    });
+    assertWipedClean(partnerClearSnap, 'R4 P1-1 /partner/ Clear session wipeAll', { isPartner: true });
+    assert.equal(await cdp.evalJs(`document.getElementById('partner-inspect-btn')?.hidden`), true);
+
+    // Re-run synthetic partner check, set target 1234.56 + open proof + secret, verify pagehide & pageshow(persisted=true)
+    await cdp.evalJs(`(() => {
+      const inp = document.getElementById('partner-jwt-input');
+      inp.value = 'eyJhbGciOiJIUzI1NiJ9.partner-test-payload.sig';
+      document.getElementById('partner-run-btn').click();
+    })()`);
+    await waitForCondition(
+      cdp,
+      `!document.getElementById('ruler-stage').hidden && /^Short by /.test(document.getElementById('verdict-figure')?.textContent?.trim() || '')`,
+      15000,
+    );
+    const partnerPrePageHide = await cdp.evalJs(`(() => {
+      const inp = document.getElementById('target-input');
+      inp.focus();
+      inp.value = '1234.56';
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      document.getElementById('partner-inspect-btn').click();
+      document.getElementById('partner-jwt-input').value = 'eyJhbGciOiJIUzI1NiJ9.partner-secret-bf.sig';
+      return {
+        quoteVal: document.getElementById('metric-quote')?.textContent?.trim() || '',
+        proofChildren: document.getElementById('proof-panel')?.childElementCount,
+      };
+    })()`);
+    assert.ok(partnerPrePageHide.proofChildren > 0);
+
+    await cdp.evalJs(`(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+    await setViewport(cdp, 1366, 768);
+    await setViewport(cdp, 1440, 900);
+    const partnerPageHideSnap = await inspectWipedSurface(cdp, {
+      isPartner: true,
+      forbiddenTokens: [
+        '1234.56',
+        '1,234.56',
+        'partner-secret-bf',
+        'partner-test-payload',
+        'Exact private USDC',
+        '0.000000000000000000 USDC',
+        'Short by',
+        'intents_executed',
+        partnerPrePageHide.quoteVal,
+      ],
+    });
+    assertWipedClean(partnerPageHideSnap, 'R4 P1-1 /partner/ pagehide + pageshow(persisted)', { isPartner: true });
+
     cdp.off('Fetch.requestPaused', onPartnerFetch);
     await cdp.send('Fetch.disable');
 
@@ -1648,6 +2029,7 @@ async function main() {
     console.log(` - P1-3 proof <details> + focus persisted across >=2 ticks; P1-4 drag outside SVG committed; P1-5 IME verified`);
     console.log(` - 429 cooldown verified: initial tokens (Retry-After=2 & 60s fallback) + diagnostic basic/advanced probes (0 calls before expiry, 1 manual call after)`);
     console.log(` - R3 P1-1 delayed probes (1.2s basic 401 & advanced 429) lock Return to public quote/cross-controls (0 forced calls), clear busy cleanly on finish/reopen, and abort cleanly on mid-flight Clear session`);
+    console.log(` - R4 P1-1 / T58 session wipe verified: direct Clear session, mid-flight delayed 401 Clear session, Chrome BFCache /partner/ -> history.back() (pageshow.persisted=true), and /partner/ wipeAll/pagehide/pageshow leave zero hidden DOM/control/ruler/proof residue; fresh check + resize renders cleanly`);
     console.log(` - /partner/ local synthetic-session / empty-balance / public-dry UI test (not live Partner JWT): hygiene, IME/slider/reset-axis, idle expiry auto-lock`);
     console.log(` - P2-1 360x800 mobile labels >=12px & 999999999999.99 fits; P2-2 140ms/180ms motion & 0ms reduced-motion verified`);
     console.log(` - P2-5 receipt bottom ${receiptMetrics.lastRequiredBottom.toFixed(1)}px <= 900px at 1440x900; Scope footer ${footerLines} lines`);

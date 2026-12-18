@@ -245,6 +245,7 @@ export class CalibratedRulerView {
   private currentDecimals: number = CANONICAL_DECIMALS;
   private lastPreviewAtomic: bigint | null = null;
   private lastRenderInput: RulerRenderInput | null = null;
+  private abortActiveDrag: (() => void) | null = null;
 
   private mainNodes: MainSvgNodes | null = null;
   private mobileLabelsEl: HTMLDivElement | null = null;
@@ -348,6 +349,22 @@ export class CalibratedRulerView {
 
     const onWindowPointerCancel = (event: PointerEvent): void => {
       finishDrag(event.pointerId, 'cancel');
+    };
+
+    this.abortActiveDrag = () => {
+      if (this.activePointerId === null) return;
+      const pointerId = this.activePointerId;
+      this.activePointerId = null;
+      this.lastPreviewAtomic = null;
+      window.removeEventListener('pointerup', onWindowPointerUp);
+      window.removeEventListener('pointercancel', onWindowPointerCancel);
+      try {
+        if (this.mainHost.hasPointerCapture(pointerId)) {
+          this.mainHost.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if pointer capture was already lost
+      }
     };
 
     this.mainHost.addEventListener('pointerdown', (event: PointerEvent) => {
@@ -1211,6 +1228,38 @@ export class CalibratedRulerView {
 
     this.loupeSvg = svg;
     this.loupeHost.replaceChildren(svg);
+  }
+
+  reset(): void {
+    this.abortActiveDrag?.();
+    this.canDrag = false;
+    this.currentAxisMax = computeNiceAxisMax(pow10(CANONICAL_DECIMALS));
+    this.currentDecimals = CANONICAL_DECIMALS;
+    this.lastPreviewAtomic = null;
+    this.lastRenderInput = null;
+
+    if (this.mainNodes) {
+      this.mainNodes.axisMaxText.textContent = '';
+      this.mainNodes.qBaselineText.textContent = '';
+      this.mainNodes.refNameText.textContent = '';
+      this.mainNodes.refValText.textContent = '';
+      this.mainNodes.targetNameText.textContent = '';
+      this.mainNodes.targetValText.textContent = '';
+      this.mainNodes.svg.setAttribute('data-dragging', 'false');
+    }
+    this.mainNodes = null;
+    this.mobileLabelsEl = null;
+    this.mainHost.replaceChildren();
+
+    this.loupeSvg = null;
+    this.loupeCaption.textContent = '';
+    this.loupeHost.replaceChildren();
+    this.loupePanel.hidden = true;
+    this.rulerStage.setAttribute('data-loupe', 'hidden');
+  }
+
+  clear(): void {
+    this.reset();
   }
 
   getMainSvg(): SVGSVGElement | null {

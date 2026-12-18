@@ -1,4 +1,5 @@
 import {
+  CANONICAL_DECIMALS,
   centUnit,
   computeNiceAxisMax,
   formatCentEditable,
@@ -11,6 +12,47 @@ export function syncTargetInputWidth(input: HTMLInputElement, text?: string): vo
   const value = text ?? input.value;
   const ch = Math.max(8, value.length + 1);
   input.style.setProperty('--target-ch', String(ch));
+}
+
+export function resetTargetInputElement(input: HTMLInputElement): void {
+  input.value = '';
+  input.defaultValue = '';
+  if (typeof input.removeAttribute === 'function') {
+    input.removeAttribute('value');
+  }
+  input.autocomplete = 'off';
+  if (typeof input.setAttribute === 'function') {
+    input.setAttribute('autocomplete', 'off');
+    input.setAttribute('aria-invalid', 'false');
+  }
+  input.disabled = false;
+  syncTargetInputWidth(input, '');
+}
+
+export function resetRangeSliderElement(
+  slider: HTMLInputElement,
+  axisMaxAtomic: bigint = computeNiceAxisMax(pow10(CANONICAL_DECIMALS), CANONICAL_DECIMALS),
+  decimals: number = CANONICAL_DECIMALS,
+): void {
+  const u = centUnit(decimals);
+  const maxSliderUsdc = Math.max(1, Number(axisMaxAtomic / u) / 100);
+  const maxStr = maxSliderUsdc.toFixed(2);
+  slider.min = '0.01';
+  slider.max = maxStr;
+  slider.step = '0.01';
+  slider.defaultValue = '0.01';
+  slider.value = '0.01';
+  if (typeof slider.setAttribute === 'function') {
+    slider.setAttribute('min', '0.01');
+    slider.setAttribute('max', maxStr);
+    slider.setAttribute('step', '0.01');
+    slider.setAttribute('value', '0.01');
+  }
+  if (typeof slider.removeAttribute === 'function') {
+    slider.removeAttribute('aria-valuenow');
+    slider.removeAttribute('aria-valuetext');
+  }
+  slider.disabled = false;
 }
 
 export function computeSnapshotAxisMax(
@@ -188,6 +230,7 @@ export interface TargetInputBindings {
 
 export interface TargetInputHandle {
   readonly isComposing: () => boolean;
+  readonly reset: () => void;
   readonly destroy: () => void;
 }
 
@@ -276,7 +319,14 @@ export function attachTargetInputHandlers(
 
   return {
     isComposing: () => composing,
+    reset: () => {
+      composing = false;
+      lastCompositionEndAt = null;
+      resetTargetInputElement(input);
+    },
     destroy: () => {
+      composing = false;
+      lastCompositionEndAt = null;
       input.removeEventListener('compositionstart', onCompositionStart);
       input.removeEventListener('compositionend', onCompositionEnd);
       input.removeEventListener('input', onInput);

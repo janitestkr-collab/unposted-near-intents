@@ -345,6 +345,18 @@ export function buildAnonymousSummary(vm: ProofViewModel): string {
   ].join('\n');
 }
 
+export function clearProofPanel(container: HTMLElement): void {
+  if (typeof container.querySelectorAll === 'function') {
+    for (const det of container.querySelectorAll<HTMLDetailsElement>('details[data-disclosure]')) {
+      det.open = false;
+    }
+    for (const feedback of container.querySelectorAll<HTMLElement>('.copy-feedback, [role="status"]')) {
+      feedback.textContent = '';
+    }
+  }
+  container.replaceChildren();
+}
+
 export function renderProofPanel(
   container: HTMLElement,
   vm: ProofViewModel,
@@ -527,6 +539,7 @@ export function renderProofPanel(
   copyBtn.addEventListener('click', () => {
     const summary = buildAnonymousSummary(vm);
     void actions.onCopyAnonymousSummary(summary).then((ok) => {
+      if (!copyFeedback.isConnected) return;
       copyFeedback.textContent = ok
         ? 'Anonymous summary copied (zero amounts or IDs).'
         : 'Clipboard unavailable in this browser context.';

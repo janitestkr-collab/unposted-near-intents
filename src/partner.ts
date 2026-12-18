@@ -32,7 +32,7 @@ import {
 } from './net/rpc.ts';
 import { PrivateSessionManager, type PrivateBalanceSnapshot } from './net/session.ts';
 import type { VerifiedQuote, VerifiedTokenCatalog } from './net/validate.ts';
-import { renderProofPanel, updateProofFreshnessText } from './ui/proof.ts';
+import { clearProofPanel, renderProofPanel, updateProofFreshnessText } from './ui/proof.ts';
 import { CalibratedRulerView } from './ui/rule.ts';
 import {
   applyTargetReset,
@@ -41,6 +41,8 @@ import {
   attachTargetSliderHandlers,
   computeExpandedAxisMax,
   computeSnapshotAxisMax,
+  resetRangeSliderElement,
+  resetTargetInputElement,
   syncRangeSliderToTarget,
   syncTargetInputWidth,
   type TargetAxisSnapshot,
@@ -160,6 +162,14 @@ export function bootstrapPartnerApp(): void {
 
   const clearSecretInput = (): void => {
     jwtInput.value = '';
+    jwtInput.defaultValue = '';
+    if (typeof jwtInput.removeAttribute === 'function') {
+      jwtInput.removeAttribute('value');
+    }
+    jwtInput.autocomplete = 'off';
+    if (typeof jwtInput.setAttribute === 'function') {
+      jwtInput.setAttribute('autocomplete', 'off');
+    }
   };
 
   const clearFreshnessTimers = (): void => {
@@ -256,6 +266,30 @@ export function bootstrapPartnerApp(): void {
     }, 1000);
   };
 
+  const clearIdleDomSurfaces = (): void => {
+    clearSecretInput();
+    if (document.activeElement === targetInput && typeof targetInput.blur === 'function') {
+      targetInput.blur();
+    }
+    if (targetInputHandle) {
+      targetInputHandle.reset();
+    } else {
+      resetTargetInputElement(targetInput);
+    }
+    resetRangeSliderElement(targetSlider, targetState.axisMaxAtomic, CANONICAL_DECIMALS);
+    metricPrivate.textContent = '';
+    metricQuoteLabel.textContent = '';
+    metricQuote.textContent = '';
+    verdictSpare.textContent = '';
+    verdictSpare.hidden = true;
+    resetTargetBtn.hidden = true;
+    sublineNote.textContent = '';
+    sublineNote.setAttribute('data-tone', 'neutral');
+    liveAnnouncer.textContent = '';
+    rulerView.reset();
+    clearProofPanel(proofPanel);
+  };
+
   const wipeAll = (): void => {
     clearSecretInput();
     clearFreshnessTimers();
@@ -275,6 +309,7 @@ export function bootstrapPartnerApp(): void {
     quote = null;
     quoteError = null;
     lastProbe = null;
+    activeMode = 'basic';
     confidentialUnavailable = false;
     targetState.targetAtomic = null;
     targetState.initialSuggestedTarget = null;
@@ -283,8 +318,10 @@ export function bootstrapPartnerApp(): void {
     targetState.inputError = null;
     targetState.userHasEditedTarget = false;
     targetState.axisMaxAtomic = computeNiceAxisMax(pow10(CANONICAL_DECIMALS));
+    isDragging = false;
     proofOpen = false;
     loading = false;
+    clearIdleDomSurfaces();
     render();
   };
 
@@ -390,12 +427,13 @@ export function bootstrapPartnerApp(): void {
       partnerMain.setAttribute('data-proof-open', 'false');
       verdictRow.setAttribute('data-state', 'idle');
       verdictFigure.textContent = 'Paste key for one dry check';
-      verdictSpare.hidden = true;
       metricsLine.hidden = true;
       rulerStage.hidden = true;
       inspectBtn.hidden = true;
+      inspectBtn.textContent = 'Inspect proof';
+      inspectBtn.setAttribute('aria-expanded', 'false');
       proofPanel.hidden = true;
-      sublineNote.textContent = '';
+      clearIdleDomSurfaces();
       evidenceFacts.textContent = 'Key cleared immediately after one request';
       return;
     }
@@ -426,6 +464,8 @@ export function bootstrapPartnerApp(): void {
     );
     if (!verdictSpare.hidden && decision.diffDisplay) {
       verdictSpare.textContent = `${decision.diffDisplay.display} spare`;
+    } else {
+      verdictSpare.textContent = '';
     }
 
     metricsLine.hidden = false;
@@ -561,9 +601,12 @@ export function bootstrapPartnerApp(): void {
         try {
           session.wipe();
           await session.authenticateEphemeral(policy, saltInfo.currentSalt, controller.signal);
-          balance = await session.fetchPrivateBalance(policy, tokens.usdc.assetId, controller.signal);
+          const nextBalance = await session.fetchPrivateBalance(policy, tokens.usdc.assetId, controller.signal);
+          if (policy.getGeneration() !== flowGen) return;
+          balance = nextBalance;
           balanceError = null;
         } catch (err) {
+          if (policy.getGeneration() !== flowGen) return;
           balance = null;
           if (err instanceof PolicyError && err.kind === 'rate_limited_429') {
             scheduleRetryCooldown(err.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC);
@@ -574,13 +617,16 @@ export function bootstrapPartnerApp(): void {
 
       const simPromise = (async () => {
         try {
-          simulation = await simulateEmptyIntentWithKeyA(
+          const nextSim = await simulateEmptyIntentWithKeyA(
             policy,
             saltInfo.currentSalt,
             controller.signal,
           );
+          if (policy.getGeneration() !== flowGen) return;
+          simulation = nextSim;
           simulationError = null;
         } catch (err) {
+          if (policy.getGeneration() !== flowGen) return;
           simulation = null;
           simulationError = err instanceof Error ? err.message : 'Simulation failed.';
         }
@@ -639,12 +685,14 @@ export function bootstrapPartnerApp(): void {
       quoteError = err instanceof Error ? err.message : 'Partner dry quote request failed.';
     } finally {
       window.clearTimeout(timer);
-      loading = false;
       clearSecretInput();
       if (activeController === controller) {
         activeController = null;
       }
-      render();
+      if (policy.getGeneration() === flowGen) {
+        loading = false;
+        render();
+      }
     }
   };
 
@@ -734,6 +782,13 @@ export function bootstrapPartnerApp(): void {
   });
   window.addEventListener('pagehide', () => {
     wipeAll();
+  });
+  window.addEventListener('pageshow', (event: PageTransitionEvent) => {
+    if (event.persisted) {
+      wipeAll();
+    } else if (!loading && !quote && !confidentialUnavailable && !quoteError) {
+      clearIdleDomSurfaces();
+    }
   });
 
   render();

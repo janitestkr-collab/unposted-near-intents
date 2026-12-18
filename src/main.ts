@@ -39,6 +39,7 @@ import {
 } from './net/session.ts';
 import type { VerifiedQuote, VerifiedTokenCatalog } from './net/validate.ts';
 import {
+  clearProofPanel,
   DiagnosticCooldownTracker,
   DiagnosticProbeTracker,
   renderProofPanel,
@@ -54,6 +55,8 @@ import {
   attachTargetSliderHandlers,
   computeExpandedAxisMax,
   computeSnapshotAxisMax,
+  resetRangeSliderElement,
+  resetTargetInputElement,
   syncRangeSliderToTarget,
   syncTargetInputWidth,
   type TargetInputHandle,
@@ -362,6 +365,29 @@ export function bootstrapMainApp(): void {
     return parts.join(' · ') || 'Check incomplete';
   };
 
+  const clearIdleDomSurfaces = (): void => {
+    if (document.activeElement === targetInput && typeof targetInput.blur === 'function') {
+      targetInput.blur();
+    }
+    if (targetInputHandle) {
+      targetInputHandle.reset();
+    } else {
+      resetTargetInputElement(targetInput);
+    }
+    resetRangeSliderElement(targetSlider, state.axisMaxAtomic, CANONICAL_DECIMALS);
+    metricPrivate.textContent = '';
+    metricQuoteLabel.textContent = '';
+    metricQuote.textContent = '';
+    verdictSpare.textContent = '';
+    verdictSpare.hidden = true;
+    resetTargetBtn.hidden = true;
+    sublineNote.textContent = '';
+    sublineNote.setAttribute('data-tone', 'neutral');
+    liveAnnouncer.textContent = '';
+    rulerView.reset();
+    clearProofPanel(proofPanel);
+  };
+
   const render = (): void => {
     const decimals = getDecimals();
     const hasSession = session.isAuthenticated() || state.balance !== null;
@@ -376,19 +402,17 @@ export function bootstrapMainApp(): void {
       verdictRow.setAttribute('data-state', 'idle');
       verdictIndicator.replaceChildren();
       verdictFigure.textContent = 'Ready to check one lot';
-      verdictSpare.hidden = true;
-      sublineNote.textContent = '';
-      sublineNote.setAttribute('data-tone', 'neutral');
+      clearIdleDomSurfaces();
       primaryActionBtn.textContent = 'Check one lot';
       primaryActionBtn.disabled = isAnyFlowOrProbeBusy();
       primaryActionBtn.setAttribute('aria-expanded', 'false');
       primaryActionBtn.removeAttribute('aria-busy');
       evidenceFacts.textContent = buildEvidenceFactsLine();
-    if (evidencePrivacy) {
-      evidencePrivacy.textContent = state.userHasEditedTarget
-        ? `Target stays in this tab (${policy.getRequestsSinceSnapshot()} edit requests)`
-        : 'Target stays in this tab';
-    }
+      if (evidencePrivacy) {
+        evidencePrivacy.textContent = state.userHasEditedTarget
+          ? `Target stays in this tab (${policy.getRequestsSinceSnapshot()} edit requests)`
+          : 'Target stays in this tab';
+      }
       return;
     }
 
@@ -428,6 +452,7 @@ export function bootstrapMainApp(): void {
         verdictSpare.textContent = `${decision.diffDisplay.display} spare`;
       } else {
         verdictSpare.hidden = true;
+        verdictSpare.textContent = '';
       }
     } else if (isShortfall) {
       verdictRow.setAttribute('data-state', 'shortfall');
@@ -435,12 +460,14 @@ export function bootstrapMainApp(): void {
       verdictIndicator.replaceChildren(...(icon ? [icon] : []));
       verdictFigure.textContent = decision.headline;
       verdictSpare.hidden = true;
+      verdictSpare.textContent = '';
     } else {
       verdictRow.setAttribute('data-state', 'warning');
       const icon = makeIndicatorSvg('warning');
       verdictIndicator.replaceChildren(...(icon ? [icon] : []));
       verdictFigure.textContent = decision.headline;
       verdictSpare.hidden = true;
+      verdictSpare.textContent = '';
     }
 
     // Compact context metrics
@@ -759,6 +786,7 @@ export function bootstrapMainApp(): void {
 
     state.phase = 'idle';
     state.loadingStep = '';
+    state.catalog = null;
     state.balance = null;
     state.balanceError = null;
     state.simulation = null;
@@ -776,8 +804,10 @@ export function bootstrapMainApp(): void {
     state.inputRaw = '';
     state.inputError = null;
     state.axisMaxAtomic = computeNiceAxisMax(pow10(CANONICAL_DECIMALS));
+    state.isDragging = false;
     state.proofOpen = false;
     state.freshness = null;
+    clearIdleDomSurfaces();
     render();
   };
 
@@ -1182,6 +1212,14 @@ export function bootstrapMainApp(): void {
 
   window.addEventListener('pagehide', () => {
     wipeAllState();
+  });
+
+  window.addEventListener('pageshow', (event: PageTransitionEvent) => {
+    if (event.persisted) {
+      wipeAllState();
+    } else if (state.phase === 'idle') {
+      clearIdleDomSurfaces();
+    }
   });
 
   // MetaMask account/chain change hygiene (T58)

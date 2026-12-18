@@ -45,10 +45,12 @@ import {
   DiagnosticCooldownTracker,
   DiagnosticProbeTracker,
   buildAnonymousSummary,
+  clearProofPanel,
   formatFreshnessText,
   updateProofDiagnosticCooldowns,
 } from '../../src/ui/proof.ts';
 import {
+  CalibratedRulerView,
   LOUPE_TRACK_WIDTH,
   MAIN_TRACK_WIDTH,
   computeLoupeGeometry,
@@ -60,6 +62,8 @@ import {
   attachTargetSliderHandlers,
   computeExpandedAxisMax,
   computeSnapshotAxisMax,
+  resetRangeSliderElement,
+  resetTargetInputElement,
   syncRangeSliderToTarget,
   type TargetAxisSnapshot,
 } from '../../src/ui/target-input.ts';
@@ -1039,16 +1043,20 @@ test('P1-6 & P1-7 & P1-8 & P1-9 regressions: 429 fallback, partner idle expiry s
   assert.equal(abortCancelled, true, 'Stalled stream reader must be cancelled on external abort');
 });
 
-test('T58: pagehide/visibilitychange/wallet-change wipes exist and zero persistent storage is used', () => {
+test('T58: pagehide/pageshow/visibilitychange/wallet-change wipes exist and zero persistent storage is used', () => {
   for (const rel of ['src/main.ts', 'src/partner.ts']) {
     const code = readFileSync(join(ROOT, rel), 'utf8');
     assert.ok(code.includes('visibilitychange'), rel);
     assert.ok(code.includes('pagehide'), rel);
+    assert.ok(code.includes('pageshow'), rel);
+    assert.ok(code.includes('rulerView.reset()'), rel);
+    assert.ok(code.includes('clearProofPanel('), rel);
     assert.equal(/localStorage|sessionStorage|document\.cookie|indexedDB/.test(code), false, rel);
   }
   const mainSrc = readFileSync(join(ROOT, 'src/main.ts'), 'utf8');
   assert.ok(mainSrc.includes('accountsChanged'));
   assert.ok(mainSrc.includes('chainChanged'));
+  assert.ok(mainSrc.includes('state.catalog = null'));
 });
 
 test('T59: per-path CSP headers in public/_headers (never /*) and wrangler.jsonc static assets contract', () => {
@@ -1378,4 +1386,166 @@ test('R3 P1-1 regression: diagnostic probe sequence/abort lock and cross-button 
   assert.equal(pubBtn.disabled, false);
   assert.equal(pubBtn.textContent, 'Return to public quote');
   assert.equal(walletBtn.disabled, false);
+});
+
+test('R4 P1-1 / T58 regression: target input/slider reset, proof panel clear, and ruler reset block stale redraws', () => {
+  // 1) Target input reset clears value, defaultValue, value attr, composition state, aria-invalid, and width
+  const inputAttrs = new Map<string, string>([
+    ['value', '1234.56'],
+    ['aria-invalid', 'true'],
+  ]);
+  const inputTarget = new EventTarget();
+  let lastCh = '';
+  const mockInput = Object.assign(inputTarget, {
+    value: '1234.56',
+    defaultValue: '1234.56',
+    autocomplete: 'on',
+    disabled: true,
+    style: {
+      setProperty(name: string, value: string) {
+        if (name === '--target-ch') lastCh = value;
+      },
+    },
+    setAttribute(name: string, value: string) {
+      inputAttrs.set(name, value);
+    },
+    getAttribute(name: string) {
+      return inputAttrs.get(name) ?? null;
+    },
+    removeAttribute(name: string) {
+      inputAttrs.delete(name);
+    },
+  }) as unknown as HTMLInputElement;
+
+  const handle = attachTargetInputHandlers(mockInput, {
+    getDecimals: () => 18,
+    getCurrentTarget: () => null,
+    getLastCommittedTarget: () => null,
+    onValidLiveValue: () => {},
+    onInvalidLiveValue: () => {},
+    onStepOrCommit: () => {},
+    onRevert: () => {},
+  });
+
+  mockInput.dispatchEvent(new Event('compositionstart'));
+  assert.equal(handle.isComposing(), true);
+
+  handle.reset();
+  assert.equal(handle.isComposing(), false, 'reset must clear composition state');
+  assert.equal(mockInput.value, '');
+  assert.equal(mockInput.defaultValue, '');
+  assert.equal(inputAttrs.has('value'), false);
+  assert.equal(mockInput.autocomplete, 'off');
+  assert.equal(inputAttrs.get('autocomplete'), 'off');
+  assert.equal(inputAttrs.get('aria-invalid'), 'false');
+  assert.equal(mockInput.disabled, false);
+  assert.equal(lastCh, '8');
+
+  // Standalone resetTargetInputElement behaves identically
+  mockInput.value = '999.99';
+  mockInput.defaultValue = '999.99';
+  inputAttrs.set('aria-invalid', 'true');
+  resetTargetInputElement(mockInput);
+  assert.equal(mockInput.value, '');
+  assert.equal(mockInput.defaultValue, '');
+  assert.equal(inputAttrs.get('aria-invalid'), 'false');
+  handle.destroy();
+
+  // 2) Range slider reset restores neutral bounds/value and strips stale aria-valuenow / aria-valuetext
+  const sliderAttrs = new Map<string, string>([
+    ['aria-valuenow', '1234.56'],
+    ['aria-valuetext', '1234.56 USDC'],
+  ]);
+  const mockSlider = {
+    min: '0.01',
+    max: '2000.00',
+    step: '0.01',
+    value: '1234.56',
+    defaultValue: '1234.56',
+    disabled: true,
+    setAttribute(name: string, value: string) {
+      sliderAttrs.set(name, value);
+    },
+    getAttribute(name: string) {
+      return sliderAttrs.get(name) ?? null;
+    },
+    removeAttribute(name: string) {
+      sliderAttrs.delete(name);
+    },
+  } as unknown as HTMLInputElement;
+
+  resetRangeSliderElement(mockSlider);
+  assert.equal(mockSlider.min, '0.01');
+  assert.equal(mockSlider.max, '2.00');
+  assert.equal(mockSlider.step, '0.01');
+  assert.equal(mockSlider.value, '0.01');
+  assert.equal(mockSlider.defaultValue, '0.01');
+  assert.equal(mockSlider.disabled, false);
+  assert.equal(sliderAttrs.has('aria-valuenow'), false);
+  assert.equal(sliderAttrs.has('aria-valuetext'), false);
+
+  // 3) clearProofPanel resets open disclosures, blanks copy feedback, and empties children
+  const mockDet = { open: true } as unknown as HTMLDetailsElement;
+  const mockFeedback = { textContent: 'Anonymous summary copied' } as unknown as HTMLElement;
+  let proofReplaced = false;
+  const mockProof = {
+    querySelectorAll(sel: string) {
+      if (sel.includes('details')) return [mockDet];
+      if (sel.includes('copy-feedback')) return [mockFeedback];
+      return [];
+    },
+    replaceChildren() {
+      proofReplaced = true;
+    },
+  } as unknown as HTMLElement;
+
+  clearProofPanel(mockProof);
+  assert.equal(mockDet.open, false);
+  assert.equal(mockFeedback.textContent, '');
+  assert.equal(proofReplaced, true);
+
+  // 4) CalibratedRulerView.reset() clears cached lastRenderInput, hosts, caption, and blocks resize redraws
+  const stageAttrs = new Map<string, string>([['data-loupe', 'visible']]);
+  let mainHostCleared = 0;
+  let loupeHostCleared = 0;
+  const rulerStage = {
+    setAttribute(k: string, v: string) {
+      stageAttrs.set(k, v);
+    },
+  } as unknown as HTMLElement;
+  const mainHost = Object.assign(new EventTarget(), {
+    replaceChildren() {
+      mainHostCleared += 1;
+    },
+    hasPointerCapture: () => false,
+    releasePointerCapture: () => {},
+  }) as unknown as HTMLElement;
+  const loupePanel = { hidden: false } as unknown as HTMLElement;
+  const loupeCaption = { textContent: 'Magnified detail · 400× · 42.90–43.00 USDC' } as unknown as HTMLElement;
+  const loupeHost = {
+    replaceChildren() {
+      loupeHostCleared += 1;
+    },
+  } as unknown as HTMLElement;
+
+  const ruler = new CalibratedRulerView(rulerStage, mainHost, loupePanel, loupeCaption, loupeHost, {
+    onDragStart: () => {},
+    onTargetPreview: () => {},
+    onTargetCommit: () => {},
+  });
+  ruler.reset();
+  assert.equal(mainHostCleared, 1);
+  assert.equal(loupeHostCleared, 1);
+  assert.equal(loupeCaption.textContent, '');
+  assert.equal(loupePanel.hidden, true);
+  assert.equal(stageAttrs.get('data-loupe'), 'hidden');
+  assert.equal(ruler.getMainSvg(), null);
+  assert.equal(ruler.getLoupeSvg(), null);
+
+  // Calling refreshLoupeMagnification after reset must remain a complete no-op
+  ruler.refreshLoupeMagnification();
+  assert.equal(loupeCaption.textContent, '');
+  assert.equal(loupePanel.hidden, true);
+  assert.equal(ruler.getLoupeSvg(), null);
+  ruler.destroy();
 });
