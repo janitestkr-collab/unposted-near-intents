@@ -530,6 +530,7 @@ export class CalibratedRulerView {
       'text',
       {
         class: 'ruler-svg-label',
+        'data-axis-max': 'true',
         x: MAIN_TRACK_RIGHT,
         y: TRACK_Y - 12,
         'text-anchor': 'end',

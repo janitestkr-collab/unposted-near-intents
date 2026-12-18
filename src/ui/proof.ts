@@ -4,6 +4,7 @@ import {
 } from '../domain/amount.ts';
 import type { CoverDecision, FreshnessStatus } from '../domain/cover.ts';
 import { buildLocalLimitOrderPreview } from '../domain/order-preview.ts';
+import { DEFAULT_RETRY_AFTER_SEC } from '../net/policy.ts';
 import type { AccessProbeOutcome } from '../net/quote.ts';
 import type { EmptyIntentSimulationSummary } from '../net/rpc.ts';
 import type { PrivateBalanceSnapshot } from '../net/session.ts';
@@ -24,6 +25,74 @@ export interface ProofViewModel {
   readonly targetEditNetworkRequests: number;
   readonly isPartnerPage: boolean;
   readonly activeQuoteMode: 'public' | 'basic' | 'advanced';
+  readonly basicRetryRemainingSec?: number;
+  readonly advancedRetryRemainingSec?: number;
+  readonly publicRetryRemainingSec?: number;
+  readonly basicProbeBusy?: boolean;
+  readonly advancedProbeBusy?: boolean;
+}
+
+export type DiagnosticProbeKind = 'basic' | 'advanced';
+
+export class DiagnosticCooldownTracker {
+  private readonly blockedUntilMs: Record<DiagnosticProbeKind, number> = {
+    basic: 0,
+    advanced: 0,
+  };
+
+  block(
+    kind: DiagnosticProbeKind,
+    retryAfterSeconds: number | null | undefined,
+    nowMs: number = Date.now(),
+  ): number {
+    const secs =
+      typeof retryAfterSeconds === 'number' &&
+      Number.isFinite(retryAfterSeconds) &&
+      retryAfterSeconds > 0
+        ? retryAfterSeconds
+        : DEFAULT_RETRY_AFTER_SEC;
+    const until = nowMs + secs * 1000;
+    if (until > this.blockedUntilMs[kind]) {
+      this.blockedUntilMs[kind] = until;
+    }
+    return this.blockedUntilMs[kind];
+  }
+
+  getBlockedUntilMs(kind: DiagnosticProbeKind): number {
+    return this.blockedUntilMs[kind];
+  }
+
+  getRemainingSec(kind: DiagnosticProbeKind, nowMs: number = Date.now()): number {
+    const until = this.blockedUntilMs[kind];
+    if (until <= nowMs) {
+      if (until !== 0) {
+        this.blockedUntilMs[kind] = 0;
+      }
+      return 0;
+    }
+    return Math.ceil((until - nowMs) / 1000);
+  }
+
+  isBlocked(kind: DiagnosticProbeKind, nowMs: number = Date.now()): boolean {
+    return this.getRemainingSec(kind, nowMs) > 0;
+  }
+
+  clear(kind?: DiagnosticProbeKind): void {
+    if (kind) {
+      this.blockedUntilMs[kind] = 0;
+    } else {
+      this.blockedUntilMs.basic = 0;
+      this.blockedUntilMs.advanced = 0;
+    }
+  }
+}
+
+export interface ProofDiagnosticButtonState {
+  readonly basicRemainingSec: number;
+  readonly advancedRemainingSec: number;
+  readonly publicRemainingSec?: number;
+  readonly basicBusy?: boolean;
+  readonly advancedBusy?: boolean;
 }
 
 export interface ProofPanelActions {
@@ -84,6 +153,75 @@ export function updateProofFreshnessText(
   if (!node) return false;
   node.textContent = formatFreshnessText(freshness);
   return true;
+}
+
+function applyBasicButtonState(
+  btn: HTMLButtonElement,
+  remainingSec: number,
+  busy: boolean,
+): void {
+  if (busy) {
+    btn.disabled = true;
+    btn.textContent = 'Checking basic access…';
+  } else if (remainingSec > 0) {
+    btn.disabled = true;
+    btn.textContent = `Retry basic access in ${remainingSec}s`;
+  } else {
+    btn.disabled = false;
+    btn.textContent = 'Check basic access';
+  }
+}
+
+function applyAdvancedButtonState(
+  btn: HTMLButtonElement,
+  remainingSec: number,
+  busy: boolean,
+  idleLabel: string,
+): void {
+  if (busy) {
+    btn.disabled = true;
+    btn.textContent = 'Requesting confidential quote…';
+  } else if (remainingSec > 0) {
+    btn.disabled = true;
+    btn.textContent = `Retry confidential quote in ${remainingSec}s`;
+  } else {
+    btn.disabled = false;
+    btn.textContent = idleLabel;
+  }
+}
+
+function applyPublicButtonState(
+  btn: HTMLButtonElement,
+  remainingSec: number,
+): void {
+  if (remainingSec > 0) {
+    btn.disabled = true;
+    btn.textContent = `Retry public quote in ${remainingSec}s`;
+  } else {
+    btn.disabled = false;
+    btn.textContent = 'Return to public quote';
+  }
+}
+
+// Surgical diagnostic cooldown updater: mutates only button disabled/label state
+// without replacing proof DOM nodes or disturbing open disclosures/focus.
+export function updateProofDiagnosticCooldowns(
+  container: HTMLElement,
+  diag: ProofDiagnosticButtonState,
+): void {
+  const basicBtn = container.querySelector<HTMLButtonElement>('[data-diagnostic-btn="basic"]');
+  if (basicBtn) {
+    applyBasicButtonState(basicBtn, diag.basicRemainingSec, Boolean(diag.basicBusy));
+  }
+  const advBtn = container.querySelector<HTMLButtonElement>('[data-diagnostic-btn="advanced"]');
+  if (advBtn) {
+    const idleLabel = advBtn.getAttribute('data-idle-label') || 'Try confidential quote';
+    applyAdvancedButtonState(advBtn, diag.advancedRemainingSec, Boolean(diag.advancedBusy), idleLabel);
+  }
+  const pubBtn = container.querySelector<HTMLButtonElement>('[data-diagnostic-btn="public"]');
+  if (pubBtn) {
+    applyPublicButtonState(pubBtn, diag.publicRemainingSec ?? 0);
+  }
 }
 
 // T60: Anonymous summary contains ONLY the 3 high-level states & verification booleans.
@@ -309,21 +447,55 @@ export function renderProofPanel(
     const basicBtn = el('button', 'secondary-btn', 'Check basic access');
     basicBtn.type = 'button';
     basicBtn.setAttribute('data-focus-key', 'check-basic');
+    basicBtn.setAttribute('data-diagnostic-btn', 'basic');
+    applyBasicButtonState(
+      basicBtn,
+      vm.basicRetryRemainingSec ?? 0,
+      Boolean(vm.basicProbeBusy),
+    );
     basicBtn.addEventListener('click', actions.onCheckBasicAccess);
     actionRow.appendChild(basicBtn);
   }
 
   if (!vm.isPartnerPage && actions.onSwitchQuoteMode) {
-    const nextMode = vm.activeQuoteMode === 'public' ? 'advanced' : 'public';
-    const switchLabel =
-      nextMode === 'advanced'
-        ? 'Try confidential quote'
-        : 'Return to public quote';
-    const switchBtn = el('button', 'secondary-btn', switchLabel);
-    switchBtn.type = 'button';
-    switchBtn.setAttribute('data-focus-key', 'switch-mode');
-    switchBtn.addEventListener('click', () => actions.onSwitchQuoteMode?.(nextMode));
-    actionRow.appendChild(switchBtn);
+    if (vm.activeQuoteMode === 'public') {
+      const switchBtn = el('button', 'secondary-btn', 'Try confidential quote');
+      switchBtn.type = 'button';
+      switchBtn.setAttribute('data-focus-key', 'switch-mode');
+      switchBtn.setAttribute('data-diagnostic-btn', 'advanced');
+      switchBtn.setAttribute('data-idle-label', 'Try confidential quote');
+      applyAdvancedButtonState(
+        switchBtn,
+        vm.advancedRetryRemainingSec ?? 0,
+        Boolean(vm.advancedProbeBusy),
+        'Try confidential quote',
+      );
+      switchBtn.addEventListener('click', () => actions.onSwitchQuoteMode?.('advanced'));
+      actionRow.appendChild(switchBtn);
+    } else {
+      if (!vm.quote) {
+        const retryAdvBtn = el('button', 'secondary-btn', 'Retry confidential quote');
+        retryAdvBtn.type = 'button';
+        retryAdvBtn.setAttribute('data-focus-key', 'retry-advanced');
+        retryAdvBtn.setAttribute('data-diagnostic-btn', 'advanced');
+        retryAdvBtn.setAttribute('data-idle-label', 'Retry confidential quote');
+        applyAdvancedButtonState(
+          retryAdvBtn,
+          vm.advancedRetryRemainingSec ?? 0,
+          Boolean(vm.advancedProbeBusy),
+          'Retry confidential quote',
+        );
+        retryAdvBtn.addEventListener('click', () => actions.onSwitchQuoteMode?.('advanced'));
+        actionRow.appendChild(retryAdvBtn);
+      }
+      const switchBtn = el('button', 'secondary-btn', 'Return to public quote');
+      switchBtn.type = 'button';
+      switchBtn.setAttribute('data-focus-key', 'switch-mode');
+      switchBtn.setAttribute('data-diagnostic-btn', 'public');
+      applyPublicButtonState(switchBtn, vm.publicRetryRemainingSec ?? 0);
+      switchBtn.addEventListener('click', () => actions.onSwitchQuoteMode?.('public'));
+      actionRow.appendChild(switchBtn);
+    }
   }
 
   actionRow.appendChild(copyFeedback);

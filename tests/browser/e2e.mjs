@@ -252,6 +252,26 @@ function b64Json(obj) {
   return Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
 }
 
+async function dispatchRealKey(cdp, { key, code, windowsVirtualKeyCode, modifiers = 0 }) {
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key,
+    code,
+    windowsVirtualKeyCode,
+    nativeVirtualKeyCode: windowsVirtualKeyCode,
+    modifiers,
+  });
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key,
+    code,
+    windowsVirtualKeyCode,
+    nativeVirtualKeyCode: windowsVirtualKeyCode,
+    modifiers,
+  });
+  await new Promise((r) => setTimeout(r, 80));
+}
+
 async function main() {
   const { server, baseUrl } = await startStaticServer();
   const tempProfile = mkdtempSync(join(tmpdir(), 'unposted-cdp-'));
@@ -288,7 +308,11 @@ async function main() {
           expected401Logs.push(`${text} (${url})`);
           return;
         }
-        if (text.includes('429') && url.includes('1click.chaindefuser.com/v0/tokens')) {
+        if (
+          text.includes('429') &&
+          (url.includes('1click.chaindefuser.com/v0/tokens') ||
+            url.includes('1click.chaindefuser.com/v0/quote'))
+        ) {
           expected429Logs.push(`${text} (${url})`);
           return;
         }
@@ -601,7 +625,7 @@ async function main() {
         const mainSvg = document.querySelector('.ruler-svg');
         const loupeSvg = document.querySelector('.loupe-svg');
         const caption = document.getElementById('loupe-caption')?.textContent?.trim() || '';
-        const axisText = document.querySelector('.ruler-mobile-scale span:last-child')?.textContent || document.querySelectorAll('.ruler-svg text')[1]?.textContent || '50 USDC';
+        const axisText = document.querySelector('.ruler-svg [data-axis-max="true"]')?.textContent || document.querySelector('.ruler-mobile-scale span:last-child')?.textContent || '50 USDC';
         const axisNum = parseFloat(axisText.replace(/,/g, ''));
         const spanMatch = /([0-9.]+)–([0-9.]+)\\s+USDC$/.exec(caption);
         const spanNum = spanMatch ? (parseFloat(spanMatch[2]) - parseFloat(spanMatch[1])) : 0;
@@ -651,27 +675,308 @@ async function main() {
           assert.ok(lh >= 12, `P2-1: Mobile ruler label height ${lh}px < 12px at 360x800`);
         }
 
-        // P2-1: Max 15-char input 999999999999.99 fits without horizontal clipping inside input or document
-        const maxInputCheck = await cdp.evalJs(`(() => {
+        // P2-1 + R2 P1-1: Max 15-char input 999999999999.99 fits without clipping, AND Reset restores target + axisMax + slider simultaneously
+        const maxAndResetCheck = await cdp.evalJs(`(() => {
           const inp = document.getElementById('target-input');
+          const slider = document.getElementById('target-slider');
+          const getAxisText = () =>
+            document.querySelector('.ruler-svg [data-axis-max="true"]')?.textContent?.trim() ||
+            document.querySelector('.ruler-mobile-scale span:last-child')?.textContent?.trim() || '';
+          const getMobileAxisText = () =>
+            document.querySelector('.ruler-mobile-scale span:last-child')?.textContent?.trim() || '';
+
+          const beforeAxis = getAxisText();
+          const beforeSliderMax = slider.max;
+          const beforeTarget = inp.value;
+
           inp.focus();
           inp.value = '999999999999.99';
           inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false }));
-          const res = {
+          const expanded = {
             clientWidth: inp.clientWidth,
             scrollWidth: inp.scrollWidth,
-            docOverflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)
+            docOverflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+            axisText: getAxisText(),
+            sliderMax: slider.max,
           };
+
           document.getElementById('reset-target-btn').click();
-          return res;
+          const afterReset = {
+            targetVal: inp.value,
+            axisText: getAxisText(),
+            mobileAxisText: getMobileAxisText(),
+            sliderMax: slider.max,
+            sliderVal: slider.value,
+          };
+          return { beforeAxis, beforeSliderMax, beforeTarget, expanded, afterReset };
         })()`);
         assert.ok(
-          maxInputCheck.scrollWidth <= maxInputCheck.clientWidth + 1,
-          `P2-1: max input clipped at 360x800 (scrollWidth=${maxInputCheck.scrollWidth} > clientWidth=${maxInputCheck.clientWidth})`,
+          maxAndResetCheck.expanded.scrollWidth <= maxAndResetCheck.expanded.clientWidth + 1,
+          `P2-1: max input clipped at 360x800 (scrollWidth=${maxAndResetCheck.expanded.scrollWidth} > clientWidth=${maxAndResetCheck.expanded.clientWidth})`,
         );
-        assert.equal(maxInputCheck.docOverflow, 0, `P2-1: max input caused horizontal overflow at 360x800`);
+        assert.equal(maxAndResetCheck.expanded.docOverflow, 0, `P2-1: max input caused horizontal overflow at 360x800`);
+        assert.equal(maxAndResetCheck.expanded.axisText, '2,000,000,000,000 USDC', 'Expected max input to expand SVG axisMax to 2T');
+        assert.equal(maxAndResetCheck.expanded.sliderMax, '2000000000000.00', 'Expected max input to expand slider max to 2T');
+        assert.equal(maxAndResetCheck.afterReset.targetVal, gapState.targetVal, 'R2 P1-1: Reset must restore initial target');
+        assert.equal(maxAndResetCheck.afterReset.axisText, maxAndResetCheck.beforeAxis, 'R2 P1-1: Reset must restore SVG axisMax to initial bound');
+        assert.equal(maxAndResetCheck.afterReset.mobileAxisText, maxAndResetCheck.beforeAxis, 'R2 P1-1: Reset must restore mobile axisMax to initial bound');
+        assert.equal(maxAndResetCheck.afterReset.sliderMax, maxAndResetCheck.beforeSliderMax, 'R2 P1-1: Reset must restore slider max');
+        assert.equal(maxAndResetCheck.afterReset.sliderVal, gapState.targetVal, 'R2 P1-1: Reset must restore slider value');
+        assert.equal(providerRequests.length, reqsBeforeEdit, 'R2 P1-1: max input + Reset must send 0 HTTP requests');
       }
     }
+
+    // --- 7b. R2 P1-1 Desktop Axis Verification + R2 P2-1 Real Chrome Slider Shift+Arrow / Enter / Escape ---
+    await setViewport(cdp, 1440, 900);
+    const desktopAfterReset = await cdp.evalJs(`(() => {
+      const axisText = document.querySelector('.ruler-svg [data-axis-max="true"]')?.textContent?.trim() || '';
+      const slider = document.getElementById('target-slider');
+      const caption = document.getElementById('loupe-caption')?.textContent?.trim() || '';
+      const magMatch = /·\\s+(\\d+)×\\s+·/.exec(caption);
+      return {
+        axisText,
+        sliderMax: slider.max,
+        sliderVal: slider.value,
+        targetVal: document.getElementById('target-input').value,
+        shownMag: magMatch ? parseInt(magMatch[1], 10) : 0,
+      };
+    })()`);
+    assert.equal(desktopAfterReset.targetVal, gapState.targetVal);
+    assert.equal(desktopAfterReset.sliderVal, gapState.targetVal);
+    assert.match(desktopAfterReset.axisText, /^\d+(?:,\d+)* USDC$/);
+    assert.ok(parseFloat(desktopAfterReset.axisText.replace(/,/g, '')) <= 1000, `R2 P1-1 desktop: axisMax stuck at ${desktopAfterReset.axisText}`);
+    assert.ok(parseFloat(desktopAfterReset.sliderMax) <= 1000, `R2 P1-1 desktop: slider max stuck at ${desktopAfterReset.sliderMax}`);
+    assert.ok(desktopAfterReset.shownMag > 0 && desktopAfterReset.shownMag < 100000, `R2 P1-1 desktop: abnormal magnification ${desktopAfterReset.shownMag}x`);
+
+    const initialTargetCents = Math.round(parseFloat(gapState.targetVal) * 100);
+    await cdp.evalJs(`document.getElementById('target-slider').focus()`);
+    // Shift = modifier 8 in CDP
+    await dispatchRealKey(cdp, { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37, modifiers: 8 });
+    const afterShiftLeft = await cdp.evalJs(`({
+      input: document.getElementById('target-input').value,
+      slider: document.getElementById('target-slider').value
+    })`);
+    const expectedMinus1 = ((initialTargetCents - 100) / 100).toFixed(2);
+    assert.equal(afterShiftLeft.input, expectedMinus1, `R2 P2-1: Shift+ArrowLeft must step -1.00 USDC (got ${afterShiftLeft.input}, expected ${expectedMinus1})`);
+    assert.equal(afterShiftLeft.slider, expectedMinus1);
+
+    await dispatchRealKey(cdp, { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39, modifiers: 8 });
+    const afterShiftRight = await cdp.evalJs(`document.getElementById('target-input').value`);
+    assert.equal(afterShiftRight, gapState.targetVal, 'R2 P2-1: Shift+ArrowRight must step +1.00 USDC with no double step');
+
+    await dispatchRealKey(cdp, { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40, modifiers: 8 });
+    const afterShiftDown = await cdp.evalJs(`document.getElementById('target-input').value`);
+    assert.equal(afterShiftDown, expectedMinus1, 'R2 P2-1: Shift+ArrowDown must step -1.00 USDC');
+
+    await dispatchRealKey(cdp, { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38, modifiers: 8 });
+    const afterShiftUp = await cdp.evalJs(`document.getElementById('target-input').value`);
+    assert.equal(afterShiftUp, gapState.targetVal, 'R2 P2-1: Shift+ArrowUp must step +1.00 USDC');
+
+    // Slider preview -> Escape revert -> preview -> Enter commit -> Reset
+    await cdp.evalJs(`(() => {
+      const s = document.getElementById('target-slider');
+      s.focus();
+      s.value = '25.00';
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await dispatchRealKey(cdp, { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    const afterSliderEsc = await cdp.evalJs(`document.getElementById('target-input').value`);
+    assert.equal(afterSliderEsc, gapState.targetVal, 'R2 P2-1: Escape on slider must revert uncommitted preview');
+
+    await cdp.evalJs(`(() => {
+      const s = document.getElementById('target-slider');
+      s.focus();
+      s.value = '25.00';
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await dispatchRealKey(cdp, { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await cdp.evalJs(`(() => {
+      const s = document.getElementById('target-slider');
+      s.value = '15.00';
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await dispatchRealKey(cdp, { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    const afterSliderEnterAndEsc = await cdp.evalJs(`document.getElementById('target-input').value`);
+    assert.equal(afterSliderEnterAndEsc, '25.00', 'R2 P2-1: Enter on slider must commit value as revert baseline');
+
+    await cdp.evalJs(`document.getElementById('reset-target-btn').click()`);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(providerRequests.length, reqsBeforeEdit, 'R2 P2-1: slider keyboard edits + reset must send 0 HTTP requests');
+
+    // --- 7c. R2 P1-2 Diagnostic 429 Cooldown (basic & advanced separately, 0 calls before expiry, 1 manual after) ---
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(cdp, `!document.getElementById('proof-panel').hidden && !!document.querySelector('[data-diagnostic-btn="basic"]')`, 5000);
+
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: 'https://1click.chaindefuser.com/v0/quote', requestStage: 'Request' }],
+    });
+    let diagBasicHits = 0;
+    let diagAdvancedHits = 0;
+    const onDiag429Fetch = async (p) => {
+      if (p.request.method === 'OPTIONS') {
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: p.requestId,
+          responseCode: 204,
+          responseHeaders: [
+            { name: 'Access-Control-Allow-Origin', value: '*' },
+            { name: 'Access-Control-Allow-Headers', value: 'content-type, authorization, x-api-key' },
+            { name: 'Access-Control-Allow-Methods', value: 'GET, POST, OPTIONS' },
+          ],
+          body: '',
+        });
+        return;
+      }
+      const body = JSON.parse(p.request.postData || '{}');
+      const level = body.confidentiality;
+      if (level === 'basic') {
+        diagBasicHits += 1;
+        if (diagBasicHits === 1) {
+          await cdp.send('Fetch.fulfillRequest', {
+            requestId: p.requestId,
+            responseCode: 429,
+            responseHeaders: [
+              { name: 'Content-Type', value: 'application/json' },
+              { name: 'Access-Control-Allow-Origin', value: '*' },
+              { name: 'Access-Control-Expose-Headers', value: 'Retry-After' },
+              { name: 'Retry-After', value: '2' },
+            ],
+            body: b64Json({ message: 'basic probe rate limited' }),
+          });
+        } else {
+          await cdp.send('Fetch.fulfillRequest', {
+            requestId: p.requestId,
+            responseCode: 401,
+            responseHeaders: [
+              { name: 'Content-Type', value: 'application/json' },
+              { name: 'Access-Control-Allow-Origin', value: '*' },
+            ],
+            body: b64Json({ message: 'Unauthorized' }),
+          });
+        }
+        return;
+      }
+      if (level === 'advanced') {
+        diagAdvancedHits += 1;
+        if (diagAdvancedHits === 1) {
+          await cdp.send('Fetch.fulfillRequest', {
+            requestId: p.requestId,
+            responseCode: 429,
+            responseHeaders: [
+              { name: 'Content-Type', value: 'application/json' },
+              { name: 'Access-Control-Allow-Origin', value: '*' },
+              { name: 'Access-Control-Expose-Headers', value: 'Retry-After' },
+              { name: 'Retry-After', value: '2' },
+            ],
+            body: b64Json({ message: 'advanced probe rate limited' }),
+          });
+        } else {
+          await cdp.send('Fetch.fulfillRequest', {
+            requestId: p.requestId,
+            responseCode: 401,
+            responseHeaders: [
+              { name: 'Content-Type', value: 'application/json' },
+              { name: 'Access-Control-Allow-Origin', value: '*' },
+            ],
+            body: b64Json({ message: 'Unauthorized' }),
+          });
+        }
+        return;
+      }
+      await cdp.send('Fetch.continueRequest', { requestId: p.requestId });
+    };
+    cdp.on('Fetch.requestPaused', onDiag429Fetch);
+
+    // Basic diagnostic 429 test
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="basic"]').click()`);
+    await waitForCondition(
+      cdp,
+      `/^Retry basic access in [12]s$/.test(document.querySelector('[data-diagnostic-btn="basic"]')?.textContent?.trim() || '')`,
+      5000,
+    );
+    const basicLockedState = await cdp.evalJs(`({
+      basicDisabled: document.querySelector('[data-diagnostic-btn="basic"]')?.disabled,
+      basicText: document.querySelector('[data-diagnostic-btn="basic"]')?.textContent?.trim(),
+      advDisabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+      advText: document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim(),
+    })`);
+    assert.equal(diagBasicHits, 1);
+    assert.equal(basicLockedState.basicDisabled, true, 'R2 P1-2: basic button must disable on 429');
+    assert.equal(basicLockedState.advDisabled, false, 'R2 P1-2: basic 429 must not block advanced button');
+
+    // Attempt forced click while basic cooldown is active -> handler MUST guard and make 0 calls
+    await cdp.evalJs(`(() => {
+      const b = document.querySelector('[data-diagnostic-btn="basic"]');
+      b.disabled = false;
+      b.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(diagBasicHits, 1, 'R2 P1-2: basic cooldown must allow 0 calls before expiry');
+
+    // Wait past 2s expiry -> button re-enables cleanly with 0 auto-refetch
+    await new Promise((r) => setTimeout(r, 2250));
+    const basicRecovered = await cdp.evalJs(`({
+      disabled: document.querySelector('[data-diagnostic-btn="basic"]')?.disabled,
+      text: document.querySelector('[data-diagnostic-btn="basic"]')?.textContent?.trim(),
+    })`);
+    assert.equal(basicRecovered.disabled, false, 'R2 P1-2: basic button must re-enable after expiry');
+    assert.equal(basicRecovered.text, 'Check basic access');
+    assert.equal(diagBasicHits, 1, 'R2 P1-2: basic expiry must NOT auto-refetch');
+
+    // Manual retry after expiry -> exactly 1 call
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="basic"]').click()`);
+    await waitForCondition(
+      cdp,
+      `(document.getElementById('proof-panel')?.textContent || '').includes('Basic quote · HTTP 401')`,
+      5000,
+    );
+    assert.equal(diagBasicHits, 2, 'R2 P1-2: manual basic click after expiry must send 1 call');
+
+    // Advanced diagnostic 429 test
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="advanced"]').click()`);
+    await waitForCondition(
+      cdp,
+      `/^Retry confidential quote in [12]s$/.test(document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim() || '')`,
+      5000,
+    );
+    const advLockedState = await cdp.evalJs(`({
+      advDisabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+      advText: document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim(),
+      basicDisabled: document.querySelector('[data-diagnostic-btn="basic"]')?.disabled,
+    })`);
+    assert.equal(diagAdvancedHits, 1);
+    assert.equal(advLockedState.advDisabled, true, 'R2 P1-2: advanced button must disable on 429');
+    assert.equal(advLockedState.basicDisabled, false, 'R2 P1-2: advanced 429 must not block basic button');
+
+    // Forced click before expiry -> 0 calls
+    await cdp.evalJs(`(() => {
+      const b = document.querySelector('[data-diagnostic-btn="advanced"]');
+      b.disabled = false;
+      b.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(diagAdvancedHits, 1, 'R2 P1-2: advanced cooldown must allow 0 calls before expiry');
+
+    // Wait past 2s expiry -> re-enables with 0 auto-refetch
+    await new Promise((r) => setTimeout(r, 2250));
+    const advRecovered = await cdp.evalJs(`({
+      disabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+      text: document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim(),
+    })`);
+    assert.equal(advRecovered.disabled, false, 'R2 P1-2: advanced button must re-enable after expiry');
+    assert.equal(advRecovered.text, 'Retry confidential quote');
+    assert.equal(diagAdvancedHits, 1, 'R2 P1-2: advanced expiry must NOT auto-refetch');
+
+    // Manual click after expiry -> 1 call
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="advanced"]').click()`);
+    await waitForCondition(
+      cdp,
+      `(document.getElementById('proof-panel')?.textContent || '').includes('Advanced quote · HTTP 401')`,
+      5000,
+    );
+    assert.equal(diagAdvancedHits, 2, 'R2 P1-2: manual advanced click after expiry must send 1 call');
+
+    cdp.off('Fetch.requestPaused', onDiag429Fetch);
+    await cdp.send('Fetch.disable');
 
     // End session wipe verification (L07)
     await setViewport(cdp, 1440, 900);
@@ -789,7 +1094,7 @@ async function main() {
     assert.equal(partnerCheck.lsLen, 0);
     assert.equal(partnerCheck.ssLen, 0);
 
-    // P1-7 & P1-5 on /partner/: Fulfill auth/refresh with 2s expiresIn + real SDK-signed quote for matching deadline
+    // Local synthetic-session / empty-balance / public-dry UI test on /partner/ (NOT live Partner JWT)
     let partnerQuoteSawApiKey = false;
     let partnerQuoteSawAuth = false;
     await cdp.send('Fetch.enable', {
@@ -842,8 +1147,8 @@ async function main() {
             { name: 'Content-Type', value: 'application/json' },
             { name: 'Access-Control-Allow-Origin', value: '*' },
           ],
-          // 2-second session lifetime so P1-7 idle expiry triggers deterministically in ~2.2s
-          body: b64Json({ accessToken: 'test-access-2', expiresIn: 2 }),
+          // 4-second synthetic session lifetime so IME/slider/reset-axis run cleanly before P1-7 idle expiry
+          body: b64Json({ accessToken: 'test-access-2', expiresIn: 4 }),
         });
         return;
       }
@@ -906,7 +1211,9 @@ async function main() {
     assert.equal(partnerQuoteSawApiKey, true, 'Partner quote must send X-API-Key header');
     assert.equal(partnerQuoteSawAuth, false, 'Partner quote must not send Authorization header');
 
-    // P1-5 on /partner/: IME isComposing deferred, Enter commits, Escape reverts
+    // P1-5, R2 P1-1, and R2 P2-1 on /partner/: IME, slider Shift+Arrow, and Reset axis recovery
+    const partnerInitialTarget = await cdp.evalJs(`document.getElementById('target-input')?.value`);
+    const partnerInitialSliderMax = await cdp.evalJs(`document.getElementById('target-slider')?.max`);
     const partnerIme = await cdp.evalJs(`(async () => {
       const inp = document.getElementById('target-input');
       const before = document.getElementById('verdict-figure')?.textContent?.trim();
@@ -921,18 +1228,46 @@ async function main() {
       inp.value = '1e2';
       inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false }));
       inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      return { before, during, after, reverted: inp.value, jwtCleared: document.getElementById('partner-jwt-input').value === '' };
+      const reverted = inp.value;
+
+      // Expand to 2T then Reset -> restores initial target, axisMax, and slider max/value
+      inp.value = '999999999999.99';
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false }));
+      const expandedSliderMax = document.getElementById('target-slider')?.max;
+      document.getElementById('reset-target-btn').click();
+      return {
+        before,
+        during,
+        after,
+        reverted,
+        expandedSliderMax,
+        resetTarget: inp.value,
+        resetSliderMax: document.getElementById('target-slider')?.max,
+        resetSliderVal: document.getElementById('target-slider')?.value,
+        jwtCleared: document.getElementById('partner-jwt-input').value === ''
+      };
     })()`);
     assert.equal(partnerIme.during, partnerIme.before, 'P1-5 partner: IME must not flip verdict early');
     assert.equal(partnerIme.after, 'Lot covers target', 'P1-5 partner: compositionend must update verdict');
     assert.equal(partnerIme.reverted, '20.00', 'P1-5 partner: Enter commit + Escape revert must work');
+    assert.equal(partnerIme.expandedSliderMax, '2000000000000.00');
+    assert.equal(partnerIme.resetTarget, partnerInitialTarget, 'R2 P1-1 partner: Reset must restore target');
+    assert.equal(partnerIme.resetSliderMax, partnerInitialSliderMax, 'R2 P1-1 partner: Reset must restore slider max');
+    assert.equal(partnerIme.resetSliderVal, partnerInitialTarget, 'R2 P1-1 partner: Reset must restore slider value');
     assert.equal(partnerIme.jwtCleared, true);
 
-    // P1-7: Leave /partner/ completely idle past the 2s session expiry -> MUST auto-render Quote expired
+    // R2 P2-1 on /partner/: real Shift+ArrowLeft on focused slider steps -1.00 USDC
+    const partnerCents = Math.round(parseFloat(partnerInitialTarget) * 100);
+    await cdp.evalJs(`document.getElementById('target-slider').focus()`);
+    await dispatchRealKey(cdp, { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37, modifiers: 8 });
+    const partnerAfterShiftLeft = await cdp.evalJs(`document.getElementById('target-input')?.value`);
+    assert.equal(partnerAfterShiftLeft, ((partnerCents - 100) / 100).toFixed(2), 'R2 P2-1 partner: slider Shift+ArrowLeft must step -1.00 USDC');
+
+    // P1-7: Leave /partner/ completely idle past the 4s synthetic session expiry -> MUST auto-render Quote expired
     await waitForCondition(
       cdp,
       `document.getElementById('verdict-figure')?.textContent?.trim() === 'Quote expired' && document.getElementById('target-input')?.disabled === true`,
-      4500,
+      7000,
     );
 
     cdp.off('Fetch.requestPaused', onPartnerFetch);
@@ -951,15 +1286,19 @@ async function main() {
     assert.deepEqual(consoleErrors, [], `Unexpected console errors observed: ${JSON.stringify(consoleErrors)}`);
     assert.deepEqual(pageExceptions, [], `Page exceptions observed: ${JSON.stringify(pageExceptions)}`);
 
-    console.log('Local Chrome CDP E2E PASSED (local dist/ 127.0.0.1; deployed L01 & WebKit verified separately):');
-    console.log(` - Live single-pair (0.1 BNB -> USDC) flow verified (${reqsBeforeEdit} initial provider requests, 0 on target edits/drag/IME/reset)`);
+    console.log('Local Chrome CDP E2E PASSED (local dist/ 127.0.0.1 only):');
+    console.log(' - NOT RUN locally: post-deploy L01 (deployed origin), WebKit, and live Partner JWT auth (L08)');
+    console.log(` - Live single-pair (0.1 BNB -> USDC) flow verified (${reqsBeforeEdit} initial provider requests, 0 on target edits/slider/drag/IME/reset)`);
     console.log(` - Gap -> Crossing flip verified (${gapState.targetVal} -> ${crossingState.targetVal}); real CTM magnification: ${magObservations.join(', ')}`);
-    console.log(` - P1-3 proof <details> + focus persisted across >=2 ticks; P1-4 drag outside SVG committed; P1-5 IME + partner Enter/Escape verified`);
-    console.log(` - P1-6 429 Retry-After=2 recovery (0 auto-refetch) & 60s fallback verified; P1-7 partner idle expiry auto-locked`);
+    console.log(` - R2 P1-1 Reset axis recovery verified (999999999999.99 -> Reset restores target ${gapState.targetVal}, axis ${desktopAfterReset.axisText}, slider max ${desktopAfterReset.sliderMax}, 0 requests)`);
+    console.log(` - R2 P2-1 Slider keyboard verified (Shift+ArrowLeft/Right/Up/Down ±1.00 USDC with no double step, Enter commit, Escape revert, 0 requests)`);
+    console.log(` - P1-3 proof <details> + focus persisted across >=2 ticks; P1-4 drag outside SVG committed; P1-5 IME verified`);
+    console.log(` - 429 cooldown verified: initial tokens (Retry-After=2 & 60s fallback) + diagnostic basic/advanced probes (0 calls before expiry, 1 manual call after)`);
+    console.log(` - /partner/ local synthetic-session / empty-balance / public-dry UI test (not live Partner JWT): hygiene, IME/slider/reset-axis, idle expiry auto-lock`);
     console.log(` - P2-1 360x800 mobile labels >=12px & 999999999999.99 fits; P2-2 140ms/180ms motion & 0ms reduced-motion verified`);
     console.log(` - P2-5 receipt bottom ${receiptMetrics.lastRequiredBottom.toFixed(1)}px <= 900px at 1440x900; Scope footer ${footerLines} lines`);
     console.log(` - 0 unexpected console errors (${expected401Logs.length} expected keyless 401 probe log(s), ${expected429Logs.length} synthetic 429 test log(s)), 0 page exceptions, 0 CSP violations, 0 cookies/storage`);
-    console.log(' - Evidence screenshots written to docs/evidence/01-gap.png, 02-crossing.png, 03-receipt.png');
+    console.log(' - Evidence screenshots captured to docs/evidence/01-gap.png, 02-crossing.png, 03-receipt.png');
   } finally {
     if (cdp) {
       try {

@@ -5,7 +5,6 @@ import {
   formatCentEditable,
   formatCompactFigure,
   maxTargetAtomic,
-  parseTargetUsdc,
   pow10,
 } from './domain/amount.ts';
 import {
@@ -36,8 +35,15 @@ import type { VerifiedQuote, VerifiedTokenCatalog } from './net/validate.ts';
 import { renderProofPanel, updateProofFreshnessText } from './ui/proof.ts';
 import { CalibratedRulerView } from './ui/rule.ts';
 import {
+  applyTargetReset,
+  attachResetButtonHandler,
   attachTargetInputHandlers,
+  attachTargetSliderHandlers,
+  computeExpandedAxisMax,
+  computeSnapshotAxisMax,
+  syncRangeSliderToTarget,
   syncTargetInputWidth,
+  type TargetAxisSnapshot,
   type TargetInputHandle,
 } from './ui/target-input.ts';
 
@@ -127,15 +133,18 @@ export function bootstrapPartnerApp(): void {
   let lastProbe: AccessProbeOutcome | null = null;
   let activeMode: 'basic' | 'advanced' = 'basic';
   let confidentialUnavailable = false;
-  let targetAtomic: bigint | null = null;
-  let initialSuggestedTarget: bigint | null = null;
-  let inputRaw = '';
-  let inputError: string | null = null;
-  let axisMaxAtomic = computeNiceAxisMax(pow10(CANONICAL_DECIMALS));
+  const targetState: TargetAxisSnapshot = {
+    targetAtomic: null,
+    initialSuggestedTarget: null,
+    lastCommittedTarget: null,
+    axisMaxAtomic: computeNiceAxisMax(pow10(CANONICAL_DECIMALS)),
+    inputRaw: '',
+    inputError: null,
+    userHasEditedTarget: false,
+  };
   let isDragging = false;
   let proofOpen = false;
   let loading = false;
-  let lastCommittedTarget: bigint | null = null;
   let proofTickTimer: number | null = null;
   let retryBlockedUntilMs = 0;
   let retryCountdownTimer: number | null = null;
@@ -267,49 +276,60 @@ export function bootstrapPartnerApp(): void {
     quoteError = null;
     lastProbe = null;
     confidentialUnavailable = false;
-    targetAtomic = null;
-    initialSuggestedTarget = null;
-    inputRaw = '';
-    inputError = null;
+    targetState.targetAtomic = null;
+    targetState.initialSuggestedTarget = null;
+    targetState.lastCommittedTarget = null;
+    targetState.inputRaw = '';
+    targetState.inputError = null;
+    targetState.userHasEditedTarget = false;
+    targetState.axisMaxAtomic = computeNiceAxisMax(pow10(CANONICAL_DECIMALS));
     proofOpen = false;
     loading = false;
-    lastCommittedTarget = null;
     render();
   };
 
+  const computeCombinedAtomic = (): bigint =>
+    (balance?.availableAtomic ?? 0n) + (quote?.minAmountOutAtomic ?? 0n);
+
   const expandAxisIfNeeded = (): void => {
-    const decimals = getDecimals();
-    const C = balance && quote ? balance.availableAtomic + quote.minAmountOutAtomic : 0n;
-    const T = targetAtomic ?? 0n;
-    const top = T > C ? T : C;
-    if (top > axisMaxAtomic) {
-      axisMaxAtomic = computeNiceAxisMax(top, decimals);
-    }
+    targetState.axisMaxAtomic = computeExpandedAxisMax(
+      targetState.axisMaxAtomic,
+      computeCombinedAtomic(),
+      targetState.targetAtomic,
+      getDecimals(),
+    );
   };
 
   const applyTargetValue = (
     nextAtomic: bigint,
-    options: { commit: boolean; keepAxisFixed?: boolean },
+    options: { commit: boolean; fromReset?: boolean; keepAxisFixed?: boolean; fitAxis?: boolean },
   ): void => {
     const decimals = getDecimals();
     const u = centUnit(decimals);
     const maxVal = maxTargetAtomic(decimals);
     const clamped = nextAtomic < u ? u : nextAtomic > maxVal ? maxVal : nextAtomic;
-    targetAtomic = clamped;
-    inputRaw = formatCentEditable(clamped, decimals);
-    inputError = null;
-    if (!options.keepAxisFixed) {
+    targetState.targetAtomic = clamped;
+    targetState.inputRaw = formatCentEditable(clamped, decimals);
+    targetState.inputError = null;
+    targetState.userHasEditedTarget = !options.fromReset;
+    if (options.fromReset || options.fitAxis) {
+      targetState.axisMaxAtomic = computeSnapshotAxisMax(
+        computeCombinedAtomic(),
+        clamped,
+        decimals,
+      );
+    } else if (!options.keepAxisFixed) {
       expandAxisIfNeeded();
     }
     if (options.commit) {
-      lastCommittedTarget = clamped;
+      targetState.lastCommittedTarget = clamped;
     }
     render();
     if (options.commit) {
       const decision = evaluateCover({
         privateBalanceAtomic: balance ? balance.availableAtomic : null,
         quoteMinOutAtomic: quote ? quote.minAmountOutAtomic : null,
-        targetAtomic,
+        targetAtomic: targetState.targetAtomic,
         decimals,
         freshness: computeFreshnessNow(),
         confidentialUnavailable,
@@ -335,8 +355,8 @@ export function bootstrapPartnerApp(): void {
       },
       onDragCancel: () => {
         isDragging = false;
-        if (lastCommittedTarget !== null) {
-          applyTargetValue(lastCommittedTarget, { commit: false, keepAxisFixed: false });
+        if (targetState.lastCommittedTarget !== null) {
+          applyTargetValue(targetState.lastCommittedTarget, { commit: false, keepAxisFixed: false });
         } else {
           render();
         }
@@ -384,7 +404,7 @@ export function bootstrapPartnerApp(): void {
     const decision = evaluateCover({
       privateBalanceAtomic: balance ? balance.availableAtomic : null,
       quoteMinOutAtomic: quote ? quote.minAmountOutAtomic : null,
-      targetAtomic: inputError ? null : targetAtomic,
+      targetAtomic: targetState.inputError ? null : targetState.targetAtomic,
       decimals,
       freshness,
       confidentialUnavailable,
@@ -418,36 +438,39 @@ export function bootstrapPartnerApp(): void {
       ? formatCompactFigure(quote.minAmountOutAtomic, decimals, { maxDecimals: 4 })
       : 'Unavailable';
 
-    if (!(targetInputHandle?.isComposing() ?? false) && (document.activeElement !== targetInput || !inputError)) {
-      targetInput.value = inputRaw;
+    if (
+      !(targetInputHandle?.isComposing() ?? false) &&
+      (document.activeElement !== targetInput || !targetState.inputError)
+    ) {
+      targetInput.value = targetState.inputRaw;
     }
     syncTargetInputWidth(targetInput);
-    targetInput.setAttribute('aria-invalid', inputError ? 'true' : 'false');
+    targetInput.setAttribute('aria-invalid', targetState.inputError ? 'true' : 'false');
     targetInput.disabled = quote === null || confidentialUnavailable || Boolean(freshness && !freshness.fresh);
 
     resetTargetBtn.hidden = !(
-      initialSuggestedTarget !== null &&
-      targetAtomic !== initialSuggestedTarget &&
+      targetState.initialSuggestedTarget !== null &&
+      targetState.targetAtomic !== targetState.initialSuggestedTarget &&
       !targetInput.disabled
     );
 
-    sublineNote.textContent = inputError ?? quoteError ?? decision.subline;
-    sublineNote.setAttribute('data-tone', inputError || quoteError ? 'error' : 'neutral');
+    sublineNote.textContent = targetState.inputError ?? quoteError ?? decision.subline;
+    sublineNote.setAttribute('data-tone', targetState.inputError || quoteError ? 'error' : 'neutral');
 
     rulerStage.hidden = quote === null || confidentialUnavailable;
     if (!rulerStage.hidden) {
-      const u = centUnit(decimals);
-      const maxUsdc = Math.max(1, Number(axisMaxAtomic / u) / 100);
-      const curUsdc = targetAtomic !== null ? Number(targetAtomic / u) / 100 : 0.01;
-      targetSlider.min = '0.01';
-      targetSlider.max = maxUsdc.toFixed(2);
-      targetSlider.step = '0.01';
-      targetSlider.value = Math.min(Math.max(0.01, curUsdc), maxUsdc).toFixed(2);
+      syncRangeSliderToTarget(
+        targetSlider,
+        targetState.axisMaxAtomic,
+        targetState.targetAtomic,
+        decimals,
+        true,
+      );
       targetSlider.disabled = targetInput.disabled;
 
       rulerView.render({
         decision,
-        axisMaxAtomic,
+        axisMaxAtomic: targetState.axisMaxAtomic,
         quoteLabel: metricQuoteLabel.textContent,
         decimals,
         isDragging,
@@ -585,14 +608,16 @@ export function bootstrapPartnerApp(): void {
         const combined =
           (balance?.availableAtomic ?? 0n) + quote.minAmountOutAtomic;
         const suggested = computeInitialSuggestedTarget(combined, tokens.usdc.decimals);
-        initialSuggestedTarget = suggested;
+        targetState.initialSuggestedTarget = suggested;
         if (suggested !== null) {
-          targetAtomic = suggested;
-          inputRaw = formatCentEditable(suggested, tokens.usdc.decimals);
-          lastCommittedTarget = suggested;
+          targetState.targetAtomic = suggested;
+          targetState.inputRaw = formatCentEditable(suggested, tokens.usdc.decimals);
+          targetState.lastCommittedTarget = suggested;
+          targetState.userHasEditedTarget = false;
         }
-        axisMaxAtomic = computeNiceAxisMax(
-          targetAtomic && targetAtomic > combined ? targetAtomic : combined,
+        targetState.axisMaxAtomic = computeSnapshotAxisMax(
+          combined,
+          targetState.targetAtomic,
           tokens.usdc.decimals,
         );
         armFreshnessExpiry();
@@ -636,9 +661,19 @@ export function bootstrapPartnerApp(): void {
     wipeAll();
   });
 
-  resetTargetBtn.addEventListener('click', () => {
-    if (initialSuggestedTarget !== null) {
-      applyTargetValue(initialSuggestedTarget, { commit: true });
+  attachResetButtonHandler(resetTargetBtn, () => {
+    const restored = applyTargetReset(targetState, computeCombinedAtomic(), getDecimals());
+    if (restored !== null) {
+      render();
+      const decision = evaluateCover({
+        privateBalanceAtomic: balance ? balance.availableAtomic : null,
+        quoteMinOutAtomic: quote ? quote.minAmountOutAtomic : null,
+        targetAtomic: targetState.targetAtomic,
+        decimals: getDecimals(),
+        freshness: computeFreshnessNow(),
+        confidentialUnavailable,
+      });
+      liveAnnouncer.textContent = `${decision.headline}. ${decision.subline}`;
     }
   });
 
@@ -652,36 +687,43 @@ export function bootstrapPartnerApp(): void {
   // Shared IME-safe numeric target input + Enter commit + Escape revert (P1-5)
   targetInputHandle = attachTargetInputHandlers(targetInput, {
     getDecimals,
-    getCurrentTarget: () => targetAtomic,
-    getLastCommittedTarget: () => lastCommittedTarget,
+    getCurrentTarget: () => targetState.targetAtomic,
+    getLastCommittedTarget: () => targetState.lastCommittedTarget,
     onValidLiveValue: (raw, atomic) => {
-      inputRaw = raw;
-      inputError = null;
-      targetAtomic = atomic;
+      targetState.inputRaw = raw;
+      targetState.inputError = null;
+      targetState.targetAtomic = atomic;
+      targetState.userHasEditedTarget = true;
       expandAxisIfNeeded();
       render();
     },
     onInvalidLiveValue: (raw, message) => {
-      inputRaw = raw;
-      inputError = message;
+      targetState.inputRaw = raw;
+      targetState.inputError = message;
+      targetState.userHasEditedTarget = true;
       render();
     },
     onStepOrCommit: (atomic) => {
       applyTargetValue(atomic, { commit: true });
     },
     onRevert: (committedAtomic) => {
-      applyTargetValue(committedAtomic, { commit: false });
+      applyTargetValue(committedAtomic, { commit: false, fitAxis: true });
     },
   });
 
-  targetSlider.addEventListener('input', () => {
-    const parsed = parseTargetUsdc(targetSlider.value, getDecimals());
-    if (parsed.ok) applyTargetValue(parsed.atomic, { commit: false, keepAxisFixed: true });
-  });
-
-  targetSlider.addEventListener('change', () => {
-    const parsed = parseTargetUsdc(targetSlider.value, getDecimals());
-    if (parsed.ok) applyTargetValue(parsed.atomic, { commit: true, keepAxisFixed: false });
+  attachTargetSliderHandlers(targetSlider, {
+    getDecimals,
+    getCurrentTarget: () => targetState.targetAtomic,
+    getLastCommittedTarget: () => targetState.lastCommittedTarget,
+    onPreview: (atomic) => {
+      applyTargetValue(atomic, { commit: false, keepAxisFixed: true });
+    },
+    onStepOrCommit: (atomic) => {
+      applyTargetValue(atomic, { commit: true, keepAxisFixed: false });
+    },
+    onRevert: (committedAtomic) => {
+      applyTargetValue(committedAtomic, { commit: false, fitAxis: true });
+    },
   });
 
   // Strict partner wipe on tab hide or pagehide (spec §5 line 166, T49, T58)

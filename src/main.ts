@@ -5,7 +5,6 @@ import {
   formatCentEditable,
   formatCompactFigure,
   maxTargetAtomic,
-  parseTargetUsdc,
   pow10,
 } from './domain/amount.ts';
 import {
@@ -39,10 +38,22 @@ import {
   type PrivateBalanceSnapshot,
 } from './net/session.ts';
 import type { VerifiedQuote, VerifiedTokenCatalog } from './net/validate.ts';
-import { renderProofPanel, updateProofFreshnessText } from './ui/proof.ts';
+import {
+  DiagnosticCooldownTracker,
+  renderProofPanel,
+  updateProofDiagnosticCooldowns,
+  updateProofFreshnessText,
+  type DiagnosticProbeKind,
+} from './ui/proof.ts';
 import { CalibratedRulerView } from './ui/rule.ts';
 import {
+  applyTargetReset,
+  attachResetButtonHandler,
   attachTargetInputHandlers,
+  attachTargetSliderHandlers,
+  computeExpandedAxisMax,
+  computeSnapshotAxisMax,
+  syncRangeSliderToTarget,
   syncTargetInputWidth,
   type TargetInputHandle,
 } from './ui/target-input.ts';
@@ -69,6 +80,7 @@ interface AppState {
   confidentialUnavailable: boolean;
   targetAtomic: bigint | null;
   initialSuggestedTarget: bigint | null;
+  lastCommittedTarget: bigint | null;
   userHasEditedTarget: boolean;
   inputRaw: string;
   inputError: string | null;
@@ -167,6 +179,7 @@ export function bootstrapMainApp(): void {
     confidentialUnavailable: false,
     targetAtomic: null,
     initialSuggestedTarget: null,
+    lastCommittedTarget: null,
     userHasEditedTarget: false,
     inputRaw: '',
     inputError: null,
@@ -177,11 +190,20 @@ export function bootstrapMainApp(): void {
     freshness: null,
   };
 
+  const diagnosticCooldowns = new DiagnosticCooldownTracker();
   let activeFlowController: AbortController | null = null;
-  let lastCommittedTarget: bigint | null = null;
   let freshnessTimer: number | null = null;
   let retryCountdownTimer: number | null = null;
   let retryUnblockTimer: number | null = null;
+  const diagnosticTimers: Record<
+    DiagnosticProbeKind,
+    { interval: number | null; timeout: number | null }
+  > = {
+    basic: { interval: null, timeout: null },
+    advanced: { interval: null, timeout: null },
+  };
+  let basicProbeBusy = false;
+  let advancedProbeBusy = false;
   let lastRenderedStale = false;
   let targetInputHandle: TargetInputHandle | null = null;
 
@@ -212,22 +234,23 @@ export function bootstrapMainApp(): void {
     }
   };
 
+  const computeCombinedAtomic = (): bigint =>
+    state.balance !== null && state.quote !== null
+      ? state.balance.availableAtomic + state.quote.minAmountOutAtomic
+      : state.quote?.minAmountOutAtomic ?? 0n;
+
   const expandAxisIfNeeded = (): void => {
-    const decimals = getDecimals();
-    const C =
-      state.balance !== null && state.quote !== null
-        ? state.balance.availableAtomic + state.quote.minAmountOutAtomic
-        : state.quote?.minAmountOutAtomic ?? 0n;
-    const T = state.targetAtomic ?? 0n;
-    const maxVal = C > T ? C : T;
-    if (maxVal > 0n && (maxVal > state.axisMaxAtomic || state.axisMaxAtomic === 0n)) {
-      state.axisMaxAtomic = computeNiceAxisMax(maxVal, decimals);
-    }
+    state.axisMaxAtomic = computeExpandedAxisMax(
+      state.axisMaxAtomic,
+      computeCombinedAtomic(),
+      state.targetAtomic,
+      getDecimals(),
+    );
   };
 
   const applyTargetValue = (
     nextAtomic: bigint,
-    options: { commit: boolean; fromReset?: boolean; keepAxisFixed?: boolean },
+    options: { commit: boolean; fromReset?: boolean; keepAxisFixed?: boolean; fitAxis?: boolean },
   ): void => {
     const decimals = getDecimals();
     const minVal = centUnit(decimals);
@@ -239,11 +262,13 @@ export function bootstrapMainApp(): void {
     state.inputError = null;
     state.userHasEditedTarget = !options.fromReset;
 
-    if (!options.keepAxisFixed) {
+    if (options.fromReset || options.fitAxis) {
+      state.axisMaxAtomic = computeSnapshotAxisMax(computeCombinedAtomic(), clamped, decimals);
+    } else if (!options.keepAxisFixed) {
       expandAxisIfNeeded();
     }
     if (options.commit) {
-      lastCommittedTarget = clamped;
+      state.lastCommittedTarget = clamped;
     }
 
     render();
@@ -273,8 +298,8 @@ export function bootstrapMainApp(): void {
       },
       onDragCancel: () => {
         state.isDragging = false;
-        if (lastCommittedTarget !== null) {
-          applyTargetValue(lastCommittedTarget, { commit: false, keepAxisFixed: false });
+        if (state.lastCommittedTarget !== null) {
+          applyTargetValue(state.lastCommittedTarget, { commit: false, keepAxisFixed: false });
           announcePolite(computeDecision());
         } else {
           render();
@@ -460,18 +485,8 @@ export function bootstrapMainApp(): void {
     const hasVisualQuote = state.quote !== null && !state.confidentialUnavailable;
     rulerStage.hidden = !hasVisualQuote;
     if (hasVisualQuote) {
-      const u = centUnit(decimals);
-      const maxSliderUsdc = Number(state.axisMaxAtomic / u) / 100;
-      const curUsdc = state.targetAtomic !== null ? Number(state.targetAtomic / u) / 100 : 0.01;
-      targetSlider.min = '0.01';
-      targetSlider.max = Math.max(1, maxSliderUsdc).toFixed(2);
-      targetSlider.step = '0.01';
-      targetSlider.value = Math.min(Math.max(0.01, curUsdc), Math.max(1, maxSliderUsdc)).toFixed(2);
+      syncRangeSliderToTarget(targetSlider, state.axisMaxAtomic, state.targetAtomic, decimals, true);
       targetSlider.disabled = targetInput.disabled;
-      targetSlider.setAttribute(
-        'aria-valuetext',
-        `${state.targetAtomic !== null ? formatCentEditable(state.targetAtomic, decimals) : 'invalid'} USDC`,
-      );
 
       rulerView.render({
         decision,
@@ -530,6 +545,11 @@ export function bootstrapMainApp(): void {
           targetEditNetworkRequests: policy.getRequestsSinceSnapshot(),
           isPartnerPage: false,
           activeQuoteMode: state.activeQuoteMode,
+          basicRetryRemainingSec: diagnosticCooldowns.getRemainingSec('basic', now),
+          advancedRetryRemainingSec: diagnosticCooldowns.getRemainingSec('advanced', now),
+          publicRetryRemainingSec: retryWaitSec,
+          basicProbeBusy,
+          advancedProbeBusy,
         },
         {
           onCheckBasicAccess: () => {
@@ -552,6 +572,57 @@ export function bootstrapMainApp(): void {
         },
       );
     }
+  };
+
+  const clearDiagnosticTimers = (kind?: DiagnosticProbeKind): void => {
+    const kinds: DiagnosticProbeKind[] = kind ? [kind] : ['basic', 'advanced'];
+    for (const k of kinds) {
+      if (diagnosticTimers[k].interval !== null) {
+        window.clearInterval(diagnosticTimers[k].interval);
+        diagnosticTimers[k].interval = null;
+      }
+      if (diagnosticTimers[k].timeout !== null) {
+        window.clearTimeout(diagnosticTimers[k].timeout);
+        diagnosticTimers[k].timeout = null;
+      }
+    }
+  };
+
+  const syncProofDiagnosticButtons = (nowMs: number = Date.now()): void => {
+    if (!state.proofOpen) return;
+    const publicRemainingSec =
+      state.retryBlockedUntilMs > nowMs
+        ? Math.ceil((state.retryBlockedUntilMs - nowMs) / 1000)
+        : 0;
+    updateProofDiagnosticCooldowns(proofPanel, {
+      basicRemainingSec: diagnosticCooldowns.getRemainingSec('basic', nowMs),
+      advancedRemainingSec: diagnosticCooldowns.getRemainingSec('advanced', nowMs),
+      publicRemainingSec,
+      basicBusy: basicProbeBusy,
+      advancedBusy: advancedProbeBusy,
+    });
+  };
+
+  const scheduleDiagnosticCooldown = (
+    kind: DiagnosticProbeKind,
+    retryAfterSeconds: number | null | undefined,
+  ): void => {
+    const blockedUntil = diagnosticCooldowns.block(kind, retryAfterSeconds, Date.now());
+    clearDiagnosticTimers(kind);
+
+    const tick = (): void => {
+      const now = Date.now();
+      const remaining = diagnosticCooldowns.getRemainingSec(kind, now);
+      if (remaining <= 0) {
+        clearDiagnosticTimers(kind);
+      }
+      syncProofDiagnosticButtons(now);
+    };
+
+    const waitMs = Math.max(0, blockedUntil - Date.now());
+    diagnosticTimers[kind].timeout = window.setTimeout(tick, waitMs + 20);
+    diagnosticTimers[kind].interval = window.setInterval(tick, 250);
+    syncProofDiagnosticButtons(Date.now());
   };
 
   const clearRetryTimers = (): void => {
@@ -592,6 +663,7 @@ export function bootstrapMainApp(): void {
         primaryActionBtn.textContent = `Retry in ${remaining}s`;
         primaryActionBtn.disabled = true;
       }
+      syncProofDiagnosticButtons(now);
     };
 
     const waitMs = Math.max(0, state.retryBlockedUntilMs - Date.now());
@@ -636,6 +708,10 @@ export function bootstrapMainApp(): void {
       freshnessTimer = null;
     }
     clearRetryTimers();
+    clearDiagnosticTimers();
+    diagnosticCooldowns.clear();
+    basicProbeBusy = false;
+    advancedProbeBusy = false;
     state.retryBlockedUntilMs = 0;
     lastRenderedStale = false;
 
@@ -653,38 +729,55 @@ export function bootstrapMainApp(): void {
     state.confidentialUnavailable = false;
     state.targetAtomic = null;
     state.initialSuggestedTarget = null;
+    state.lastCommittedTarget = null;
     state.userHasEditedTarget = false;
     state.inputRaw = '';
     state.inputError = null;
+    state.axisMaxAtomic = computeNiceAxisMax(pow10(CANONICAL_DECIMALS));
     state.proofOpen = false;
     state.freshness = null;
-    lastCommittedTarget = null;
     render();
   };
 
   const runBasicAccessProbe = async (): Promise<void> => {
-    if (!state.catalog) return;
+    if (!state.catalog || basicProbeBusy || diagnosticCooldowns.isBlocked('basic')) return;
     const gen = policy.getGeneration();
+    basicProbeBusy = true;
+    syncProofDiagnosticButtons();
     const controller = new AbortController();
-    const probe = await probeConfidentialAccess({
-      policy,
-      originAsset: state.catalog.bnb.assetId,
-      destinationAsset: state.catalog.usdc.assetId,
-      level: 'basic',
-      signal: controller.signal,
-    });
-    if (policy.getGeneration() !== gen) return;
-    state.basicProbe = probe;
-    policy.markSnapshotRequestBaseline();
-    render();
+    try {
+      const probe = await probeConfidentialAccess({
+        policy,
+        originAsset: state.catalog.bnb.assetId,
+        destinationAsset: state.catalog.usdc.assetId,
+        level: 'basic',
+        signal: controller.signal,
+      });
+      if (policy.getGeneration() !== gen) return;
+      state.basicProbe = probe;
+      if (
+        probe.kind === 'error' &&
+        (probe.errorKind === 'rate_limited_429' || probe.httpStatus === 429)
+      ) {
+        scheduleDiagnosticCooldown('basic', probe.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC);
+      }
+      policy.markSnapshotRequestBaseline();
+    } finally {
+      if (policy.getGeneration() === gen) {
+        basicProbeBusy = false;
+        render();
+      }
+    }
   };
 
   const switchQuoteMode = async (mode: 'public' | 'advanced'): Promise<void> => {
     if (!state.catalog) return;
-    const gen = policy.getGeneration();
-    state.activeQuoteMode = mode;
 
     if (mode === 'advanced') {
+      if (advancedProbeBusy || diagnosticCooldowns.isBlocked('advanced')) return;
+      const gen = policy.getGeneration();
+      advancedProbeBusy = true;
+      state.activeQuoteMode = 'advanced';
       // Spec §2 line 37 + T48: deactivate prior public Q; never auto-fallback on failure
       state.quote = null;
       state.confidentialUnavailable = false;
@@ -692,31 +785,48 @@ export function bootstrapMainApp(): void {
       state.loadingStep = 'Requesting confidential dry quote…';
       render();
 
-      const probe = await probeConfidentialAccess({
-        policy,
-        originAsset: state.catalog.bnb.assetId,
-        destinationAsset: state.catalog.usdc.assetId,
-        level: 'advanced',
-      });
-      if (policy.getGeneration() !== gen) return;
+      try {
+        const probe = await probeConfidentialAccess({
+          policy,
+          originAsset: state.catalog.bnb.assetId,
+          destinationAsset: state.catalog.usdc.assetId,
+          level: 'advanced',
+        });
+        if (policy.getGeneration() !== gen) return;
 
-      state.advancedProbe = probe;
-      if (probe.kind === 'verified_quote') {
-        state.quote = probe.quote;
-        state.confidentialUnavailable = false;
-        state.phase = 'ready';
-      } else {
-        state.quote = null;
-        state.confidentialUnavailable = true;
-        state.quoteError = probe.summary;
-        state.phase = 'ready';
+        state.advancedProbe = probe;
+        if (probe.kind === 'verified_quote') {
+          state.quote = probe.quote;
+          state.confidentialUnavailable = false;
+          state.phase = 'ready';
+        } else {
+          state.quote = null;
+          state.confidentialUnavailable = true;
+          state.quoteError = probe.summary;
+          state.phase = 'ready';
+          if (
+            probe.kind === 'error' &&
+            (probe.errorKind === 'rate_limited_429' || probe.httpStatus === 429)
+          ) {
+            scheduleDiagnosticCooldown(
+              'advanced',
+              probe.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC,
+            );
+          }
+        }
+        policy.markSnapshotRequestBaseline();
+      } finally {
+        if (policy.getGeneration() === gen) {
+          advancedProbeBusy = false;
+          render();
+        }
       }
-      policy.markSnapshotRequestBaseline();
-      render();
       return;
     }
 
+    if (state.retryBlockedUntilMs > Date.now()) return;
     // Explicit return to public quote requires a fresh verified quote
+    state.activeQuoteMode = 'public';
     state.confidentialUnavailable = false;
     await runOneLotCheck({ useWallet: session.getMode() === 'wallet' });
   };
@@ -839,6 +949,9 @@ export function bootstrapMainApp(): void {
       };
 
       const runAdvancedProbeLane = async (): Promise<void> => {
+        if (diagnosticCooldowns.isBlocked('advanced')) {
+          return;
+        }
         const probe = await probeConfidentialAccess({
           policy,
           originAsset: catalog.bnb.assetId,
@@ -848,6 +961,15 @@ export function bootstrapMainApp(): void {
         });
         if (policy.getGeneration() !== flowGen) return;
         state.advancedProbe = probe;
+        if (
+          probe.kind === 'error' &&
+          (probe.errorKind === 'rate_limited_429' || probe.httpStatus === 429)
+        ) {
+          scheduleDiagnosticCooldown(
+            'advanced',
+            probe.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC,
+          );
+        }
       };
 
       await Promise.all([
@@ -877,13 +999,9 @@ export function bootstrapMainApp(): void {
         if (!state.userHasEditedTarget && state.targetAtomic === null && suggested !== null) {
           state.targetAtomic = suggested;
           state.inputRaw = formatCentEditable(suggested, decimals);
-          lastCommittedTarget = suggested;
+          state.lastCommittedTarget = suggested;
         }
-        const maxRef =
-          state.targetAtomic !== null && state.targetAtomic > combined
-            ? state.targetAtomic
-            : combined;
-        state.axisMaxAtomic = computeNiceAxisMax(maxRef, decimals);
+        state.axisMaxAtomic = computeSnapshotAxisMax(combined, state.targetAtomic, decimals);
       }
 
       state.phase = state.quote ? 'ready' : 'error';
@@ -930,13 +1048,11 @@ export function bootstrapMainApp(): void {
     wipeAllState();
   });
 
-  resetTargetBtn.addEventListener('click', () => {
-    if (state.initialSuggestedTarget !== null) {
-      applyTargetValue(state.initialSuggestedTarget, {
-        commit: true,
-        fromReset: true,
-        keepAxisFixed: false,
-      });
+  attachResetButtonHandler(resetTargetBtn, () => {
+    const restored = applyTargetReset(state, computeCombinedAtomic(), getDecimals());
+    if (restored !== null) {
+      render();
+      announcePolite(computeDecision());
     }
   });
 
@@ -944,7 +1060,7 @@ export function bootstrapMainApp(): void {
   targetInputHandle = attachTargetInputHandlers(targetInput, {
     getDecimals,
     getCurrentTarget: () => state.targetAtomic,
-    getLastCommittedTarget: () => lastCommittedTarget,
+    getLastCommittedTarget: () => state.lastCommittedTarget,
     onValidLiveValue: (raw, atomic) => {
       state.inputRaw = raw;
       state.userHasEditedTarget = true;
@@ -963,23 +1079,24 @@ export function bootstrapMainApp(): void {
       applyTargetValue(atomic, { commit: true });
     },
     onRevert: (committedAtomic) => {
-      applyTargetValue(committedAtomic, { commit: false });
+      applyTargetValue(committedAtomic, { commit: false, fitAxis: true });
     },
   });
 
-  // Synced range slider (live preview on input, polite announce only on change/release)
-  targetSlider.addEventListener('input', () => {
-    const parsed = parseTargetUsdc(targetSlider.value, getDecimals());
-    if (parsed.ok) {
-      applyTargetValue(parsed.atomic, { commit: false, keepAxisFixed: true });
-    }
-  });
-
-  targetSlider.addEventListener('change', () => {
-    const parsed = parseTargetUsdc(targetSlider.value, getDecimals());
-    if (parsed.ok) {
-      applyTargetValue(parsed.atomic, { commit: true, keepAxisFixed: false });
-    }
+  // Synced range slider (live preview on input, polite announce on change, Shift+Arrows/Enter/Escape)
+  attachTargetSliderHandlers(targetSlider, {
+    getDecimals,
+    getCurrentTarget: () => state.targetAtomic,
+    getLastCommittedTarget: () => state.lastCommittedTarget,
+    onPreview: (atomic) => {
+      applyTargetValue(atomic, { commit: false, keepAxisFixed: true });
+    },
+    onStepOrCommit: (atomic) => {
+      applyTargetValue(atomic, { commit: true, keepAxisFixed: false });
+    },
+    onRevert: (committedAtomic) => {
+      applyTargetValue(committedAtomic, { commit: false, fitAxis: true });
+    },
   });
 
   // Lifecycle guards (spec §2 line 36, §5 line 166, T58)

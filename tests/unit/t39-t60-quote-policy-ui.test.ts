@@ -41,13 +41,27 @@ import {
   type FixedQuoteRequestBody,
 } from '../../src/net/validate.ts';
 import { FreshnessExpiryScheduler } from '../../src/partner.ts';
-import { buildAnonymousSummary, formatFreshnessText } from '../../src/ui/proof.ts';
+import {
+  DiagnosticCooldownTracker,
+  buildAnonymousSummary,
+  formatFreshnessText,
+  updateProofDiagnosticCooldowns,
+} from '../../src/ui/proof.ts';
 import {
   LOUPE_TRACK_WIDTH,
   MAIN_TRACK_WIDTH,
   computeLoupeGeometry,
 } from '../../src/ui/rule.ts';
-import { attachTargetInputHandlers } from '../../src/ui/target-input.ts';
+import {
+  applyTargetReset,
+  attachResetButtonHandler,
+  attachTargetInputHandlers,
+  attachTargetSliderHandlers,
+  computeExpandedAxisMax,
+  computeSnapshotAxisMax,
+  syncRangeSliderToTarget,
+  type TargetAxisSnapshot,
+} from '../../src/ui/target-input.ts';
 
 const ROOT = process.cwd();
 const BNB_ID = CANONICAL_BSC_ASSETS.BNB.assetId;
@@ -463,7 +477,46 @@ function createMockInput(initialValue = ''): {
   return { el, getStyle: (k: string) => styles.get(k) ?? '' };
 }
 
-test('T50: 20 real input/arrow edits, Escape revert, and Reset make zero network requests on active policy and restore boundary', async () => {
+function createMockSlider(initialValue = '1.00'): HTMLInputElement {
+  const et = new EventTarget();
+  const attrs = new Map<string, string>();
+  return {
+    min: '0.01',
+    max: '100.00',
+    step: '0.01',
+    value: initialValue,
+    disabled: false,
+    setAttribute(k: string, v: string) {
+      attrs.set(k, v);
+    },
+    getAttribute(k: string) {
+      return attrs.get(k) ?? null;
+    },
+    addEventListener: et.addEventListener.bind(et),
+    removeEventListener: et.removeEventListener.bind(et),
+    dispatchEvent: et.dispatchEvent.bind(et),
+  } as unknown as HTMLInputElement;
+}
+
+function createMockButton(initialText = '', attrsInit: Record<string, string> = {}): HTMLButtonElement {
+  const et = new EventTarget();
+  const attrs = new Map<string, string>(Object.entries(attrsInit));
+  return {
+    textContent: initialText,
+    disabled: false,
+    setAttribute(k: string, v: string) {
+      attrs.set(k, v);
+    },
+    getAttribute(k: string) {
+      return attrs.get(k) ?? null;
+    },
+    addEventListener: et.addEventListener.bind(et),
+    removeEventListener: et.removeEventListener.bind(et),
+    dispatchEvent: et.dispatchEvent.bind(et),
+  } as unknown as HTMLButtonElement;
+}
+
+test('T50: 20 real input/arrow edits, Escape revert, and production Reset restore target/axis/slider with zero network requests', async () => {
   let fetches = 0;
   const policy = new NetworkPolicy(async () => {
     fetches += 1;
@@ -481,36 +534,72 @@ test('T50: 20 real input/arrow edits, Escape revert, and Reset make zero network
   await fetchVerifiedTokens(policy);
   assert.equal(fetches, 1);
   policy.markSnapshotRequestBaseline();
+  assert.equal(policy.getRequestsSinceSnapshot(), 0);
 
   const Q = parseDecimalToAtomic('43.455', 18)!;
   const initialT = parseDecimalToAtomic('43.46', 18)!;
-  let currentT: bigint | null = initialT;
-  let committedT: bigint | null = initialT;
-  let lastError: string | null = null;
+  const targetState: TargetAxisSnapshot = {
+    targetAtomic: initialT,
+    initialSuggestedTarget: initialT,
+    lastCommittedTarget: initialT,
+    axisMaxAtomic: computeSnapshotAxisMax(Q, initialT, 18),
+    inputRaw: '43.46',
+    inputError: null,
+    userHasEditedTarget: false,
+  };
   const { el: inputEl } = createMockInput('43.46');
+  const sliderEl = createMockSlider('43.46');
+  const resetBtn = createMockButton('Reset');
+
+  const syncDom = () => {
+    inputEl.value = targetState.inputRaw;
+    syncRangeSliderToTarget(sliderEl, targetState.axisMaxAtomic, targetState.targetAtomic, 18, true);
+  };
+  syncDom();
+  assert.equal(targetState.axisMaxAtomic, parseDecimalToAtomic('50', 18));
+  assert.equal(sliderEl.max, '50.00');
+  assert.equal(sliderEl.value, '43.46');
 
   const handle = attachTargetInputHandlers(inputEl, {
     getDecimals: () => 18,
-    getCurrentTarget: () => currentT,
-    getLastCommittedTarget: () => committedT,
-    onValidLiveValue: (_raw, atomic) => {
-      lastError = null;
-      currentT = atomic;
+    getCurrentTarget: () => targetState.targetAtomic,
+    getLastCommittedTarget: () => targetState.lastCommittedTarget,
+    onValidLiveValue: (raw, atomic) => {
+      targetState.inputRaw = raw;
+      targetState.inputError = null;
+      targetState.userHasEditedTarget = true;
+      targetState.targetAtomic = atomic;
+      targetState.axisMaxAtomic = computeExpandedAxisMax(targetState.axisMaxAtomic, Q, atomic, 18);
+      syncDom();
     },
-    onInvalidLiveValue: (_raw, msg) => {
-      lastError = msg;
+    onInvalidLiveValue: (raw, msg) => {
+      targetState.inputRaw = raw;
+      targetState.inputError = msg;
+      targetState.userHasEditedTarget = true;
     },
     onStepOrCommit: (atomic) => {
-      lastError = null;
-      currentT = atomic;
-      committedT = atomic;
-      inputEl.value = (Number(atomic / centUnit(18)) / 100).toFixed(2);
+      targetState.inputError = null;
+      targetState.userHasEditedTarget = true;
+      targetState.targetAtomic = atomic;
+      targetState.lastCommittedTarget = atomic;
+      targetState.inputRaw = (Number(atomic / centUnit(18)) / 100).toFixed(2);
+      targetState.axisMaxAtomic = computeExpandedAxisMax(targetState.axisMaxAtomic, Q, atomic, 18);
+      syncDom();
     },
     onRevert: (atomic) => {
-      lastError = null;
-      currentT = atomic;
-      inputEl.value = (Number(atomic / centUnit(18)) / 100).toFixed(2);
+      targetState.inputError = null;
+      targetState.targetAtomic = atomic;
+      targetState.inputRaw = (Number(atomic / centUnit(18)) / 100).toFixed(2);
+      targetState.axisMaxAtomic = computeSnapshotAxisMax(Q, atomic, 18);
+      syncDom();
     },
+  });
+
+  const detachReset = attachResetButtonHandler(resetBtn, () => {
+    const restored = applyTargetReset(targetState, Q, 18);
+    if (restored !== null) {
+      syncDom();
+    }
   });
 
   // 20 real ArrowDown/ArrowUp edits
@@ -524,17 +613,22 @@ test('T50: 20 real input/arrow edits, Escape revert, and Reset make zero network
         keyCode: key === 'ArrowDown' ? 40 : 38,
       }),
     );
-    const dec = evaluateCover({ privateBalanceAtomic: 0n, quoteMinOutAtomic: Q, targetAtomic: currentT });
+    const dec = evaluateCover({
+      privateBalanceAtomic: 0n,
+      quoteMinOutAtomic: Q,
+      targetAtomic: targetState.targetAtomic,
+    });
     assert.ok(dec.status === 'shortfall' || dec.status === 'lot_covers_target');
+    assert.equal(policy.getRequestsSinceSnapshot(), 0);
   }
   // Expected after 15 down + 5 up = -10 cents -> 43.36
-  assert.equal(currentT, parseDecimalToAtomic('43.36', 18));
-  assert.equal(committedT, parseDecimalToAtomic('43.36', 18));
+  assert.equal(targetState.targetAtomic, parseDecimalToAtomic('43.36', 18));
+  assert.equal(targetState.lastCommittedTarget, parseDecimalToAtomic('43.36', 18));
 
   // Uncommitted invalid edit followed by Escape revert
   inputEl.value = '1e2';
   inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-  assert.ok(lastError !== null);
+  assert.ok(targetState.inputError !== null);
   inputEl.dispatchEvent(
     Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
       key: 'Escape',
@@ -542,23 +636,29 @@ test('T50: 20 real input/arrow edits, Escape revert, and Reset make zero network
       keyCode: 27,
     }),
   );
-  assert.equal(lastError, null);
-  assert.equal(currentT, parseDecimalToAtomic('43.36', 18));
+  assert.equal(targetState.inputError, null);
+  assert.equal(targetState.targetAtomic, parseDecimalToAtomic('43.36', 18));
 
-  // Reset restores initial K+u boundary
-  const reset = () => {
-    currentT = initialT;
-    committedT = initialT;
-    inputEl.value = '43.46';
-  };
-  reset();
-  assert.equal(currentT, initialT);
+  // Expand axis to 2T with max target 999999999999.99, then click real Reset button
+  inputEl.value = '999999999999.99';
+  inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+  assert.equal(targetState.axisMaxAtomic, parseDecimalToAtomic('2000000000000', 18));
+  assert.equal(sliderEl.max, '2000000000000.00');
+
+  resetBtn.dispatchEvent(new Event('click', { bubbles: true }));
+  assert.equal(targetState.targetAtomic, initialT);
+  assert.equal(targetState.lastCommittedTarget, initialT);
+  assert.equal(targetState.axisMaxAtomic, parseDecimalToAtomic('50', 18));
+  assert.equal(inputEl.value, '43.46');
+  assert.equal(sliderEl.max, '50.00');
+  assert.equal(sliderEl.value, '43.46');
   assert.equal(
-    evaluateCover({ privateBalanceAtomic: 0n, quoteMinOutAtomic: Q, targetAtomic: currentT }).status,
+    evaluateCover({ privateBalanceAtomic: 0n, quoteMinOutAtomic: Q, targetAtomic: targetState.targetAtomic }).status,
     'shortfall',
   );
   assert.equal(fetches, 1);
   assert.equal(policy.getRequestsSinceSnapshot(), 0);
+  detachReset();
   handle.destroy();
 });
 
@@ -803,7 +903,7 @@ test('T57: reduced-motion disables movement transitions (0ms) and forced-colors/
   assert.ok(css.includes('forced-colors: active'));
 });
 
-test('P1-6 & P1-7 & P1-8 & P1-9 regressions: 429 fallback, partner idle expiry scheduler, accurate disclosures, and stalled-body timeout', async () => {
+test('P1-6 & P1-7 & P1-8 & P1-9 regressions: 429 fallback, partner idle expiry scheduler, accurate disclosures, and stalled-body timeout', { timeout: 15000 }, async () => {
   // P1-6: 429 Retry-After parsing + 60s fallback when header absent
   const errWithHeader = classifyHttpStatus(429, '2');
   assert.equal(errWithHeader.kind, 'rate_limited_429');
@@ -1035,4 +1135,133 @@ test('T60: anonymous summary exposes zero amounts, identifiers, hashes, or secre
   }
   assert.ok(summary.includes('HTTP 401'));
   assert.ok(summary.includes('Target adjustment requests: 0'));
+});
+
+test('R2 regressions: slider Shift+Arrows/Enter/Escape and per-diagnostic 429 cooldown isolation', () => {
+  // 1) Slider Shift+ArrowLeft/Right/Up/Down (±1 USDC with preventDefault) + Enter/Escape
+  let currentT: bigint | null = parseDecimalToAtomic('42.72', 18)!;
+  let committedT: bigint | null = currentT;
+  const sliderEl = createMockSlider('42.72');
+  sliderEl.max = '50.00';
+
+  const detachSlider = attachTargetSliderHandlers(sliderEl, {
+    getDecimals: () => 18,
+    getCurrentTarget: () => currentT,
+    getLastCommittedTarget: () => committedT,
+    onPreview: (atomic) => {
+      currentT = atomic;
+      sliderEl.value = (Number(atomic / centUnit(18)) / 100).toFixed(2);
+    },
+    onStepOrCommit: (atomic) => {
+      currentT = atomic;
+      committedT = atomic;
+      sliderEl.value = (Number(atomic / centUnit(18)) / 100).toFixed(2);
+    },
+    onRevert: (atomic) => {
+      currentT = atomic;
+      sliderEl.value = (Number(atomic / centUnit(18)) / 100).toFixed(2);
+    },
+  });
+
+  const shiftLeft = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+    key: 'ArrowLeft',
+    shiftKey: true,
+  });
+  sliderEl.dispatchEvent(shiftLeft);
+  assert.equal(shiftLeft.defaultPrevented, true, 'Shift+ArrowLeft must preventDefault to avoid double step');
+  assert.equal(currentT, parseDecimalToAtomic('41.72', 18));
+  assert.equal(committedT, parseDecimalToAtomic('41.72', 18));
+
+  const shiftDown = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+    key: 'ArrowDown',
+    shiftKey: true,
+  });
+  sliderEl.dispatchEvent(shiftDown);
+  assert.equal(shiftDown.defaultPrevented, true);
+  assert.equal(currentT, parseDecimalToAtomic('40.72', 18));
+
+  const shiftRight = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+    key: 'ArrowRight',
+    shiftKey: true,
+  });
+  sliderEl.dispatchEvent(shiftRight);
+  assert.equal(shiftRight.defaultPrevented, true);
+  assert.equal(currentT, parseDecimalToAtomic('41.72', 18));
+
+  const shiftUp = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+    key: 'ArrowUp',
+    shiftKey: true,
+  });
+  sliderEl.dispatchEvent(shiftUp);
+  assert.equal(shiftUp.defaultPrevented, true);
+  assert.equal(currentT, parseDecimalToAtomic('42.72', 18));
+
+  // Uncommitted slider input preview reverted by Escape
+  sliderEl.value = '30.00';
+  sliderEl.dispatchEvent(new Event('input', { bubbles: true }));
+  assert.equal(currentT, parseDecimalToAtomic('30.00', 18));
+  assert.equal(committedT, parseDecimalToAtomic('42.72', 18));
+
+  const esc = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), { key: 'Escape' });
+  sliderEl.dispatchEvent(esc);
+  assert.equal(esc.defaultPrevented, true);
+  assert.equal(currentT, parseDecimalToAtomic('42.72', 18));
+
+  // Slider preview committed by Enter
+  sliderEl.value = '35.50';
+  sliderEl.dispatchEvent(new Event('input', { bubbles: true }));
+  const enter = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), { key: 'Enter' });
+  sliderEl.dispatchEvent(enter);
+  assert.equal(enter.defaultPrevented, true);
+  assert.equal(committedT, parseDecimalToAtomic('35.50', 18));
+  detachSlider();
+
+  // 2) Per-diagnostic 429 cooldown tracker (basic & advanced tracked independently)
+  const tracker = new DiagnosticCooldownTracker();
+  const baseNow = 1_766_000_000_000;
+  tracker.block('basic', 2, baseNow);
+  assert.equal(tracker.isBlocked('basic', baseNow + 1000), true);
+  assert.equal(tracker.getRemainingSec('basic', baseNow + 1000), 1);
+  assert.equal(tracker.isBlocked('advanced', baseNow + 1000), false);
+
+  // Missing Retry-After defaults to 60s
+  tracker.block('advanced', null, baseNow);
+  assert.equal(tracker.getRemainingSec('advanced', baseNow), 60);
+  assert.equal(tracker.isBlocked('basic', baseNow + 2001), false);
+  assert.equal(tracker.getRemainingSec('basic', baseNow + 2001), 0);
+  assert.equal(tracker.isBlocked('advanced', baseNow + 2001), true);
+  assert.equal(tracker.getRemainingSec('advanced', baseNow + 2001), 58);
+  assert.equal(tracker.isBlocked('advanced', baseNow + 60_001), false);
+
+  // Surgical proof button updater reflects cooldowns and re-enables cleanly at 0s
+  const basicBtn = createMockButton('Check basic access', { 'data-diagnostic-btn': 'basic' });
+  const advBtn = createMockButton('Try confidential quote', {
+    'data-diagnostic-btn': 'advanced',
+    'data-idle-label': 'Try confidential quote',
+  });
+  const mockContainer = {
+    querySelector(sel: string) {
+      if (sel === '[data-diagnostic-btn="basic"]') return basicBtn;
+      if (sel === '[data-diagnostic-btn="advanced"]') return advBtn;
+      return null;
+    },
+  } as unknown as HTMLElement;
+
+  updateProofDiagnosticCooldowns(mockContainer, {
+    basicRemainingSec: 2,
+    advancedRemainingSec: 0,
+  });
+  assert.equal(basicBtn.disabled, true);
+  assert.equal(basicBtn.textContent, 'Retry basic access in 2s');
+  assert.equal(advBtn.disabled, false);
+  assert.equal(advBtn.textContent, 'Try confidential quote');
+
+  updateProofDiagnosticCooldowns(mockContainer, {
+    basicRemainingSec: 0,
+    advancedRemainingSec: 59,
+  });
+  assert.equal(basicBtn.disabled, false);
+  assert.equal(basicBtn.textContent, 'Check basic access');
+  assert.equal(advBtn.disabled, true);
+  assert.equal(advBtn.textContent, 'Retry confidential quote in 59s');
 });
