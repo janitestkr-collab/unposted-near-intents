@@ -2,6 +2,10 @@
 
 Check whether a private USDC balance plus one fixed `0.1 BNB` lot covers a treasury reserve target without disclosing the target to the quote provider.
 
+- **Live app**: https://unposted.quiet-ledger-27a12e8884b5.workers.dev (Cloudflare Workers Static Assets, `/partner/` isolated with `Cross-Origin-Opener-Policy: same-origin`)
+- **78s live demo**: https://youtu.be/cMH8QEZChqU (1080p60 CFR, captured strictly from the live app)
+- **Track**: BNB Privacy Hackathon — NEAR Intents (`Confidential Intents` · `Confidential DeFi` nomination)
+
 ![Unposted showing a live sub-cent reserve shortfall with magnified endpoint detail](docs/evidence/01-gap.png)
 
 ## Three steps
@@ -18,11 +22,12 @@ Check whether a private USDC balance plus one fixed `0.1 BNB` lot covers a treas
 | Offline unit tests | `npm test` | `T01–T60` + regression checks (bigint math, surplus consistency, stalled-body timeout, nonce/DIP-4, session refresh/wipe, signature/echo parity, IME/slider/reset-axis/diagnostic-429 handlers, loupe CSS-pixel magnification, partner expiry timer, allowlist, CSP, privacy) |
 | Production build & bundle guard | `npm run build` | Vite MPA (`/` + `/partner/`), `0` `node:*`/Buffer/process, `0` source maps |
 | Node live provider smoke | `npm run smoke:live` | Node runtime `L02–L06` live against 1Click & FastNEAR for both BSC USDC and USDT pairs (`L08 SKIP` without partner key) |
-| Local Chrome CDP E2E | `npm run test:e2e` | Local `dist/` static server (`127.0.0.1`) + Headless Chrome CDP only: live single-pair (`0.1 BNB -> USDC`) browser flow, `L07` 0-request edits/slider/reset-axis/sign-out, synthetic 429 cooldown (initial & diagnostic `basic`/`advanced` probes), `/partner/` local synthetic-session / empty-balance / public-dry UI test (not live Partner JWT), drag/IME/motion/receipt/mobile regressions across `1440×900`, `1366×768`, `390×844`, `360×800`. Post-deploy `L01` (deployed origin), WebKit, and live Partner JWT (`L08`) are **NOT RUN** locally. |
+| Local Chrome CDP E2E | `npm run test:e2e` | Local `dist/` static server (`127.0.0.1`) + Headless Chrome CDP: live single-pair (`0.1 BNB -> USDC`) browser flow, `L07` 0-request edits/slider/reset-axis/sign-out, synthetic 429 cooldown (initial & diagnostic `basic`/`advanced` probes), delayed 401/429 flow-lock & `Clear session`/`End session` T58 + real Chrome BFCache (`pageshow.persisted=true`) wipe, `/partner/` local synthetic-session / empty-balance / public-dry UI test (not live Partner JWT), drag/IME/motion/receipt/mobile regressions across `1440×900`, `1366×768`, `390×844`, `360×800`. |
+| Deployed-origin live verification (`2026-12-18`) | Live HTTP headers + Chrome & Edge CDP | `https://unposted.quiet-ledger-27a12e8884b5.workers.dev` (Version `4f1025c6-2096-417d-933e-cad3438ce5ef`): `/` & `/partner/` `200` (single CSP header each, `no-store`, `no-referrer`, `nosniff`, `Permissions-Policy`, `COOP: same-origin` on `/partner/`), `/index.html` `307→/`, `/partner/index.html` `307→/partner/`, `/_headers` & unknown path `404`. Chrome & Edge both verified `0` pre-click requests, `15` live requests to `free.rpc.fastnear.com` + `1click.chaindefuser.com`, 1-cent verdict flip with `0` extra edit requests, `0px` horizontal overflow across `1440×900`/`1366×768`/`390×844`/`360×800`, `0` console/page errors, and T58 wipe. WebKit (unavailable on Windows) and live Partner JWT (`L08`) remain **UNVERIFIED**. |
 
 ## Architecture
 
-- **Static MPA**: `/` (`index.html`) for the main reserve check and isolated `/partner/` (`partner/index.html`) for one-shot owner Partner JWT dry checks, configured for Cloudflare Workers Static Assets (`wrangler.jsonc`, `not_found_handling: "none"`; live deployment and post-deploy `L01` remain unverified until a deployment receipt is recorded).
+- **Static MPA**: `/` (`index.html`) for the main reserve check and isolated `/partner/` (`partner/index.html`) for one-shot owner Partner JWT dry checks, deployed on Cloudflare Workers Static Assets (`wrangler.jsonc`, `not_found_handling: "none"`).
 - **Per-path CSP**: `public/_headers` defines separate strict `Content-Security-Policy` headers for `/`, `/index.html`, `/partner/`, and `/partner/index.html` (`default-src 'none'`, `connect-src` restricted strictly to `https://1click.chaindefuser.com` and `https://free.rpc.fastnear.com`).
 - **Zero persistence**: No cookies, `localStorage`, `sessionStorage`, `indexedDB`, analytics, or backend relay. Ephemeral keys are non-extractable Web Crypto `Ed25519` keys separated into simulation key A and session key B.
 

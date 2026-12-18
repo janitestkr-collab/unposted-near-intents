@@ -845,7 +845,7 @@ async function main() {
         assert.equal(maxAndResetCheck.afterReset.axisText, maxAndResetCheck.beforeAxis, 'R2 P1-1: Reset must restore SVG axisMax to initial bound');
         assert.equal(maxAndResetCheck.afterReset.mobileAxisText, maxAndResetCheck.beforeAxis, 'R2 P1-1: Reset must restore mobile axisMax to initial bound');
         assert.equal(maxAndResetCheck.afterReset.sliderMax, maxAndResetCheck.beforeSliderMax, 'R2 P1-1: Reset must restore slider max');
-        assert.equal(maxAndResetCheck.afterReset.sliderVal, gapState.targetVal, 'R2 P1-1: Reset must restore slider value');
+        assert.equal(Number(maxAndResetCheck.afterReset.sliderVal).toFixed(2), gapState.targetVal, 'R2 P1-1: Reset must restore slider value');
         assert.equal(providerRequests.length, reqsBeforeEdit, 'R2 P1-1: max input + Reset must send 0 HTTP requests');
       }
     }
@@ -866,7 +866,7 @@ async function main() {
       };
     })()`);
     assert.equal(desktopAfterReset.targetVal, gapState.targetVal);
-    assert.equal(desktopAfterReset.sliderVal, gapState.targetVal);
+    assert.equal(Number(desktopAfterReset.sliderVal).toFixed(2), gapState.targetVal);
     assert.match(desktopAfterReset.axisText, /^\d+(?:,\d+)* USDC$/);
     assert.ok(parseFloat(desktopAfterReset.axisText.replace(/,/g, '')) <= 1000, `R2 P1-1 desktop: axisMax stuck at ${desktopAfterReset.axisText}`);
     assert.ok(parseFloat(desktopAfterReset.sliderMax) <= 1000, `R2 P1-1 desktop: slider max stuck at ${desktopAfterReset.sliderMax}`);
@@ -1909,7 +1909,7 @@ async function main() {
     assert.equal(partnerIme.expandedSliderMax, '2000000000000.00');
     assert.equal(partnerIme.resetTarget, partnerInitialTarget, 'R2 P1-1 partner: Reset must restore target');
     assert.equal(partnerIme.resetSliderMax, partnerInitialSliderMax, 'R2 P1-1 partner: Reset must restore slider max');
-    assert.equal(partnerIme.resetSliderVal, partnerInitialTarget, 'R2 P1-1 partner: Reset must restore slider value');
+    assert.equal(Number(partnerIme.resetSliderVal).toFixed(2), partnerInitialTarget, 'R2 P1-1 partner: Reset must restore slider value');
     assert.equal(partnerIme.jwtCleared, true);
 
     // R2 P2-1 on /partner/: real Shift+ArrowLeft on focused slider steps -1.00 USDC
