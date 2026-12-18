@@ -14,7 +14,12 @@ import {
   evaluateFreshness,
   type FreshnessStatus,
 } from './domain/cover.ts';
-import { NetworkPolicy, TOTAL_FLOW_TIMEOUT_MS } from './net/policy.ts';
+import {
+  DEFAULT_RETRY_AFTER_SEC,
+  NetworkPolicy,
+  PolicyError,
+  TOTAL_FLOW_TIMEOUT_MS,
+} from './net/policy.ts';
 import {
   fetchVerifiedTokens,
   probeConfidentialAccess,
@@ -28,8 +33,52 @@ import {
 } from './net/rpc.ts';
 import { PrivateSessionManager, type PrivateBalanceSnapshot } from './net/session.ts';
 import type { VerifiedQuote, VerifiedTokenCatalog } from './net/validate.ts';
-import { renderProofPanel } from './ui/proof.ts';
+import { renderProofPanel, updateProofFreshnessText } from './ui/proof.ts';
 import { CalibratedRulerView } from './ui/rule.ts';
+import {
+  attachTargetInputHandlers,
+  syncTargetInputWidth,
+  type TargetInputHandle,
+} from './ui/target-input.ts';
+
+export interface ExpirySchedulerClock {
+  readonly now: () => number;
+  readonly setTimeout: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  readonly clearTimeout: (id: ReturnType<typeof setTimeout>) => void;
+}
+
+export class FreshnessExpiryScheduler {
+  private readonly clock: ExpirySchedulerClock;
+  private timerId: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(clock?: Partial<ExpirySchedulerClock>) {
+    this.clock = {
+      now: clock?.now ?? (() => Date.now()),
+      setTimeout: clock?.setTimeout ?? ((cb, ms) => globalThis.setTimeout(cb, ms)),
+      clearTimeout: clock?.clearTimeout ?? ((id) => globalThis.clearTimeout(id)),
+    };
+  }
+
+  schedule(expiresAtMs: number, onExpire: () => void): void {
+    this.cancel();
+    const delayMs = Math.max(0, expiresAtMs - this.clock.now()) + 15;
+    this.timerId = this.clock.setTimeout(() => {
+      this.timerId = null;
+      onExpire();
+    }, delayMs);
+  }
+
+  cancel(): void {
+    if (this.timerId !== null) {
+      this.clock.clearTimeout(this.timerId);
+      this.timerId = null;
+    }
+  }
+
+  hasPending(): boolean {
+    return this.timerId !== null;
+  }
+}
 
 function mustGet<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -40,7 +89,9 @@ function mustGet<T extends HTMLElement>(id: string): T {
 export function bootstrapPartnerApp(): void {
   const policy = new NetworkPolicy();
   const session = new PrivateSessionManager();
+  const expiryScheduler = new FreshnessExpiryScheduler();
 
+  const partnerMain = mustGet<HTMLElement>('partner-main');
   const clearBtn = mustGet<HTMLButtonElement>('partner-clear-btn');
   const verdictRow = mustGet<HTMLElement>('verdict-row');
   const verdictFigure = mustGet<HTMLElement>('verdict-figure');
@@ -85,6 +136,11 @@ export function bootstrapPartnerApp(): void {
   let proofOpen = false;
   let loading = false;
   let lastCommittedTarget: bigint | null = null;
+  let proofTickTimer: number | null = null;
+  let retryBlockedUntilMs = 0;
+  let retryCountdownTimer: number | null = null;
+  let retryUnblockTimer: number | null = null;
+  let targetInputHandle: TargetInputHandle | null = null;
 
   const getDecimals = (): number => catalog?.usdc.decimals ?? CANONICAL_DECIMALS;
 
@@ -97,7 +153,60 @@ export function bootstrapPartnerApp(): void {
     jwtInput.value = '';
   };
 
-  const computeFreshnessNow = (): FreshnessStatus | null => {
+  const clearFreshnessTimers = (): void => {
+    expiryScheduler.cancel();
+    if (proofTickTimer !== null) {
+      window.clearInterval(proofTickTimer);
+      proofTickTimer = null;
+    }
+  };
+
+  const clearRetryTimers = (): void => {
+    if (retryCountdownTimer !== null) {
+      window.clearInterval(retryCountdownTimer);
+      retryCountdownTimer = null;
+    }
+    if (retryUnblockTimer !== null) {
+      window.clearTimeout(retryUnblockTimer);
+      retryUnblockTimer = null;
+    }
+  };
+
+  const scheduleRetryCooldown = (retryAfterSeconds: number): void => {
+    const secs =
+      Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+        ? retryAfterSeconds
+        : DEFAULT_RETRY_AFTER_SEC;
+    const blockedUntil = Date.now() + secs * 1000;
+    if (blockedUntil > retryBlockedUntilMs) {
+      retryBlockedUntilMs = blockedUntil;
+    }
+    clearRetryTimers();
+
+    const updateRetryState = (): void => {
+      const now = Date.now();
+      const remaining =
+        retryBlockedUntilMs > now ? Math.ceil((retryBlockedUntilMs - now) / 1000) : 0;
+      if (remaining <= 0) {
+        retryBlockedUntilMs = 0;
+        clearRetryTimers();
+        if (!loading) {
+          render();
+        }
+        return;
+      }
+      if (!loading) {
+        runBtn.textContent = `Retry in ${remaining}s`;
+        runBtn.disabled = true;
+      }
+    };
+
+    const waitMs = Math.max(0, retryBlockedUntilMs - Date.now());
+    retryUnblockTimer = window.setTimeout(updateRetryState, waitMs + 20);
+    retryCountdownTimer = window.setInterval(updateRetryState, 250);
+  };
+
+  const computeFreshnessNow = (nowMs: number = Date.now()): FreshnessStatus | null => {
     if (!quote || !balance) return null;
     return evaluateFreshness(
       {
@@ -107,12 +216,42 @@ export function bootstrapPartnerApp(): void {
         requestDeadlineMs: quote.requestDeadlineMs,
         sessionExpiresAtMs: balance.sessionExpiresAtMs,
       },
-      Date.now(),
+      nowMs,
     );
+  };
+
+  const armFreshnessExpiry = (): void => {
+    clearFreshnessTimers();
+    const freshness = computeFreshnessNow();
+    if (!freshness || !freshness.fresh) return;
+
+    // Schedule exact single re-render when the quote/session window expires while idle (P1-7)
+    expiryScheduler.schedule(freshness.expiresAtMs, () => {
+      if (proofTickTimer !== null) {
+        window.clearInterval(proofTickTimer);
+        proofTickTimer = null;
+      }
+      render();
+    });
+
+    // Surgical 1s text-only freshness update while proof panel is open (P1-3)
+    proofTickTimer = window.setInterval(() => {
+      const next = computeFreshnessNow();
+      if (!next) return;
+      if (!next.fresh) {
+        clearFreshnessTimers();
+        render();
+      } else if (proofOpen) {
+        updateProofFreshnessText(proofPanel, next);
+      }
+    }, 1000);
   };
 
   const wipeAll = (): void => {
     clearSecretInput();
+    clearFreshnessTimers();
+    clearRetryTimers();
+    retryBlockedUntilMs = 0;
     if (activeController) {
       activeController.abort();
       activeController = null;
@@ -138,6 +277,16 @@ export function bootstrapPartnerApp(): void {
     render();
   };
 
+  const expandAxisIfNeeded = (): void => {
+    const decimals = getDecimals();
+    const C = balance && quote ? balance.availableAtomic + quote.minAmountOutAtomic : 0n;
+    const T = targetAtomic ?? 0n;
+    const top = T > C ? T : C;
+    if (top > axisMaxAtomic) {
+      axisMaxAtomic = computeNiceAxisMax(top, decimals);
+    }
+  };
+
   const applyTargetValue = (
     nextAtomic: bigint,
     options: { commit: boolean; keepAxisFixed?: boolean },
@@ -150,11 +299,7 @@ export function bootstrapPartnerApp(): void {
     inputRaw = formatCentEditable(clamped, decimals);
     inputError = null;
     if (!options.keepAxisFixed) {
-      const C = balance && quote ? balance.availableAtomic + quote.minAmountOutAtomic : 0n;
-      const top = clamped > C ? clamped : C;
-      if (top > axisMaxAtomic) {
-        axisMaxAtomic = computeNiceAxisMax(top, decimals);
-      }
+      expandAxisIfNeeded();
     }
     if (options.commit) {
       lastCommittedTarget = clamped;
@@ -188,6 +333,14 @@ export function bootstrapPartnerApp(): void {
         isDragging = false;
         applyTargetValue(finalVal, { commit: true, keepAxisFixed: false });
       },
+      onDragCancel: () => {
+        isDragging = false;
+        if (lastCommittedTarget !== null) {
+          applyTargetValue(lastCommittedTarget, { commit: false, keepAxisFixed: false });
+        } else {
+          render();
+        }
+      },
     },
   );
 
@@ -202,10 +355,19 @@ export function bootstrapPartnerApp(): void {
       return;
     }
 
-    runBtn.disabled = false;
-    runBtn.textContent = 'Run one dry quote';
+    const now = Date.now();
+    const retryWaitSec =
+      retryBlockedUntilMs > now ? Math.ceil((retryBlockedUntilMs - now) / 1000) : 0;
+    if (retryWaitSec > 0) {
+      runBtn.disabled = true;
+      runBtn.textContent = `Retry in ${retryWaitSec}s`;
+    } else {
+      runBtn.disabled = false;
+      runBtn.textContent = 'Run one dry quote';
+    }
 
     if (!quote && !confidentialUnavailable && !quoteError) {
+      partnerMain.setAttribute('data-proof-open', 'false');
       verdictRow.setAttribute('data-state', 'idle');
       verdictFigure.textContent = 'Paste key for one dry check';
       verdictSpare.hidden = true;
@@ -256,9 +418,10 @@ export function bootstrapPartnerApp(): void {
       ? formatCompactFigure(quote.minAmountOutAtomic, decimals, { maxDecimals: 4 })
       : 'Unavailable';
 
-    if (document.activeElement !== targetInput || !inputError) {
+    if (!(targetInputHandle?.isComposing() ?? false) && (document.activeElement !== targetInput || !inputError)) {
       targetInput.value = inputRaw;
     }
+    syncTargetInputWidth(targetInput);
     targetInput.setAttribute('aria-invalid', inputError ? 'true' : 'false');
     targetInput.disabled = quote === null || confidentialUnavailable || Boolean(freshness && !freshness.fresh);
 
@@ -296,6 +459,7 @@ export function bootstrapPartnerApp(): void {
     inspectBtn.setAttribute('aria-expanded', proofOpen ? 'true' : 'false');
     evidenceFacts.textContent = lastProbe ? lastProbe.summary : 'Partner dry quote finished';
 
+    partnerMain.setAttribute('data-proof-open', proofOpen ? 'true' : 'false');
     proofPanel.hidden = !proofOpen;
     if (proofOpen) {
       renderProofPanel(
@@ -331,6 +495,8 @@ export function bootstrapPartnerApp(): void {
   };
 
   const runOneShotPartnerCheck = async (): Promise<void> => {
+    if (retryBlockedUntilMs > Date.now()) return;
+
     const rawKey = jwtInput.value;
     // Immediately clear input field BEFORE awaiting any network I/O (spec §5, T49)
     clearSecretInput();
@@ -343,6 +509,7 @@ export function bootstrapPartnerApp(): void {
       return;
     }
 
+    clearFreshnessTimers();
     if (activeController) {
       activeController.abort();
     }
@@ -375,6 +542,9 @@ export function bootstrapPartnerApp(): void {
           balanceError = null;
         } catch (err) {
           balance = null;
+          if (err instanceof PolicyError && err.kind === 'rate_limited_429') {
+            scheduleRetryCooldown(err.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC);
+          }
           balanceError = err instanceof Error ? err.message : 'Private balance unavailable.';
         }
       })();
@@ -425,13 +595,20 @@ export function bootstrapPartnerApp(): void {
           targetAtomic && targetAtomic > combined ? targetAtomic : combined,
           tokens.usdc.decimals,
         );
+        armFreshnessExpiry();
       } else {
         quote = null;
         confidentialUnavailable = true;
         quoteError = probe.summary;
+        if (probe.kind === 'error' && probe.errorKind === 'rate_limited_429') {
+          scheduleRetryCooldown(probe.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC);
+        }
       }
     } catch (err) {
       if (policy.getGeneration() !== flowGen) return;
+      if (err instanceof PolicyError && err.kind === 'rate_limited_429') {
+        scheduleRetryCooldown(err.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC);
+      }
       quote = null;
       confidentialUnavailable = true;
       quoteError = err instanceof Error ? err.message : 'Partner dry quote request failed.';
@@ -472,35 +649,29 @@ export function bootstrapPartnerApp(): void {
     }
   });
 
-  targetInput.addEventListener('input', () => {
-    inputRaw = targetInput.value;
-    const parsed = parseTargetUsdc(targetInput.value, getDecimals());
-    if (!parsed.ok) {
-      inputError = parsed.message;
+  // Shared IME-safe numeric target input + Enter commit + Escape revert (P1-5)
+  targetInputHandle = attachTargetInputHandlers(targetInput, {
+    getDecimals,
+    getCurrentTarget: () => targetAtomic,
+    getLastCommittedTarget: () => lastCommittedTarget,
+    onValidLiveValue: (raw, atomic) => {
+      inputRaw = raw;
+      inputError = null;
+      targetAtomic = atomic;
+      expandAxisIfNeeded();
       render();
-      return;
-    }
-    inputError = null;
-    targetAtomic = parsed.atomic;
-    render();
-  });
-
-  targetInput.addEventListener('keydown', (event: KeyboardEvent) => {
-    if (event.isComposing || event.keyCode === 229) return;
-    const decimals = getDecimals();
-    const u = centUnit(decimals);
-    const step = event.shiftKey ? 100n * u : u;
-    if (event.key === 'ArrowUp' || event.key === 'ArrowRight') {
-      event.preventDefault();
-      applyTargetValue((targetAtomic ?? u) + step, { commit: true });
-    } else if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') {
-      event.preventDefault();
-      const base = targetAtomic ?? u;
-      applyTargetValue(base > step ? base - step : u, { commit: true });
-    } else if (event.key === 'Escape' && lastCommittedTarget !== null) {
-      event.preventDefault();
-      applyTargetValue(lastCommittedTarget, { commit: false });
-    }
+    },
+    onInvalidLiveValue: (raw, message) => {
+      inputRaw = raw;
+      inputError = message;
+      render();
+    },
+    onStepOrCommit: (atomic) => {
+      applyTargetValue(atomic, { commit: true });
+    },
+    onRevert: (committedAtomic) => {
+      applyTargetValue(committedAtomic, { commit: false });
+    },
   });
 
   targetSlider.addEventListener('input', () => {
@@ -526,4 +697,6 @@ export function bootstrapPartnerApp(): void {
   render();
 }
 
-bootstrapPartnerApp();
+if (typeof document !== 'undefined' && document.getElementById('partner-main')) {
+  bootstrapPartnerApp();
+}

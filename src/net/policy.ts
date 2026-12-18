@@ -164,7 +164,15 @@ function matchAllowedRoute(method: HttpMethod, urlStr: string): AllowedRoute {
   return route;
 }
 
-async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+async function readBoundedText(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
   const clHeader = response.headers.get('content-length');
   if (clHeader && /^\d+$/.test(clHeader.trim())) {
     const declared = Number.parseInt(clHeader.trim(), 10);
@@ -173,32 +181,88 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
     }
   }
 
+  const makeAbortPromise = (): { promise: Promise<never>; cleanup: () => void } => {
+    let onAbort: (() => void) | null = null;
+    const promise = new Promise<never>((_resolve, reject) => {
+      if (signal.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      onAbort = () => {
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    return {
+      promise,
+      cleanup: () => {
+        if (onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      },
+    };
+  };
+
   if (!response.body) {
-    const text = await response.text();
-    const byteLen = new TextEncoder().encode(text).byteLength;
-    if (byteLen > maxBytes) {
-      throw new PolicyError('response_too_large', 'Provider response exceeded byte limit.');
+    const abortRace = makeAbortPromise();
+    try {
+      const text = await Promise.race([response.text(), abortRace.promise]);
+      const byteLen = new TextEncoder().encode(text).byteLength;
+      if (byteLen > maxBytes) {
+        throw new PolicyError('response_too_large', 'Provider response exceeded byte limit.');
+      }
+      return text;
+    } finally {
+      abortRace.cleanup();
     }
-    return text;
   }
 
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+
+  let onCancelAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    const triggerAbort = (): void => {
+      void reader.cancel().catch(() => {
+        // ignore cancel errors on already-closed streams
+      });
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal.aborted) {
+      triggerAbort();
+      return;
+    }
+    onCancelAbort = triggerAbort;
+    signal.addEventListener('abort', triggerAbort, { once: true });
+  });
+  // Prevent unhandled rejection if abort fires synchronously with normal exit
+  abortPromise.catch(() => {});
+
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      if (signal.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const { done, value } = await Promise.race([reader.read(), abortPromise]);
+      if (signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       if (done) break;
       if (value) {
         total += value.byteLength;
         if (total > maxBytes) {
-          await reader.cancel();
+          await reader.cancel().catch(() => {});
           throw new PolicyError('response_too_large', 'Provider response exceeded byte limit.');
         }
         chunks.push(value);
       }
     }
   } finally {
+    if (onCancelAbort) {
+      signal.removeEventListener('abort', onCancelAbort);
+    }
     reader.releaseLock();
   }
 
@@ -312,6 +376,12 @@ export class NetworkPolicy {
     this.totalRequests += 1;
 
     let response: Response;
+    let rawText: string;
+    let receivedAtMs: number;
+    let retryAfterSeconds: number | null;
+    let isAllowedError: boolean;
+    let contentType: string;
+
     try {
       response = await this.fetchImpl(options.url, {
         method: options.method,
@@ -323,7 +393,32 @@ export class NetworkPolicy {
         referrerPolicy: 'no-referrer',
         signal: controller.signal,
       });
+
+      receivedAtMs = Date.now();
+
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        throw new PolicyError('redirect_blocked', 'Redirects are blocked for provider calls.', {
+          httpStatus: response.status,
+        });
+      }
+
+      const retryAfterHeader = response.headers.get('retry-after');
+      retryAfterSeconds =
+        response.status === 429
+          ? parseRetryAfterSeconds(retryAfterHeader, receivedAtMs)
+          : null;
+
+      isAllowedError = options.allowErrorStatus?.includes(response.status) ?? false;
+      if (!response.ok && !isAllowedError) {
+        throw classifyHttpStatus(response.status, retryAfterHeader, receivedAtMs);
+      }
+
+      contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+      rawText = await readBoundedText(response, route.maxBytes, controller.signal);
     } catch (err) {
+      if (err instanceof PolicyError) {
+        throw err;
+      }
       if (timedOut) {
         throw new PolicyError('timeout', 'Request timed out after 8 seconds.');
       }
@@ -345,26 +440,6 @@ export class NetworkPolicy {
       }
     }
 
-    const receivedAtMs = Date.now();
-
-    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-      throw new PolicyError('redirect_blocked', 'Redirects are blocked for provider calls.', {
-        httpStatus: response.status,
-      });
-    }
-
-    const retryAfterHeader = response.headers.get('retry-after');
-    const retryAfterSeconds = response.status === 429
-      ? parseRetryAfterSeconds(retryAfterHeader, receivedAtMs)
-      : null;
-
-    const isAllowedError = options.allowErrorStatus?.includes(response.status) ?? false;
-    if (!response.ok && !isAllowedError) {
-      throw classifyHttpStatus(response.status, retryAfterHeader, receivedAtMs);
-    }
-
-    const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-    const rawText = await readBoundedText(response, route.maxBytes);
     const trimmed = rawText.trimStart();
 
     if (contentType.includes('text/html') || trimmed.startsWith('<')) {

@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/unit/*.test.ts",
+    "test": "node --test --test-timeout=15000 tests/unit/*.test.ts",
     "build": "vite build && node scripts/check-bundle.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
     "smoke:live": "node scripts/smoke-live.ts",

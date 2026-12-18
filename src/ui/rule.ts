@@ -21,9 +21,9 @@ export const MAIN_TRACK_WIDTH = MAIN_TRACK_RIGHT - MAIN_TRACK_LEFT;
 const TRACK_Y = 38;
 const TRACK_H = 18;
 
-// Inset loupe SVG logical geometry
+// Inset loupe SVG logical geometry (raised caliper bracket with clear separation from caret)
 export const LOUPE_SVG_WIDTH = 248;
-export const LOUPE_SVG_HEIGHT = 96;
+export const LOUPE_SVG_HEIGHT = 104;
 export const LOUPE_TRACK_LEFT = 14;
 export const LOUPE_TRACK_RIGHT = 234;
 export const LOUPE_TRACK_WIDTH = LOUPE_TRACK_RIGHT - LOUPE_TRACK_LEFT;
@@ -48,6 +48,7 @@ export interface LoupeGeometry {
   readonly windowMinAtomic: bigint;
   readonly windowMaxAtomic: bigint;
   readonly magnification: number;
+  readonly isMagnified: boolean;
   readonly caption: string;
   readonly combinedX: number;
   readonly targetX: number;
@@ -58,6 +59,8 @@ export function computeLoupeGeometry(params: {
   targetAtomic: bigint | null;
   axisMaxAtomic: bigint;
   decimals?: number;
+  mainTrackCssPx?: number;
+  loupeTrackCssPx?: number;
 }): LoupeGeometry {
   const decimals = params.decimals ?? CANONICAL_DECIMALS;
   const { combinedAtomic: C, targetAtomic: T, axisMaxAtomic } = params;
@@ -68,19 +71,29 @@ export function computeLoupeGeometry(params: {
       windowMinAtomic: 0n,
       windowMaxAtomic: 0n,
       magnification: 1,
+      isMagnified: false,
       caption: '',
       combinedX: LOUPE_TRACK_LEFT,
       targetX: LOUPE_TRACK_LEFT,
     };
   }
 
+  const mainTrackPx =
+    params.mainTrackCssPx !== undefined && Number.isFinite(params.mainTrackCssPx) && params.mainTrackCssPx > 0
+      ? params.mainTrackCssPx
+      : MAIN_TRACK_WIDTH;
+  const loupeTrackPx =
+    params.loupeTrackCssPx !== undefined && Number.isFinite(params.loupeTrackCssPx) && params.loupeTrackCssPx > 0
+      ? params.loupeTrackCssPx
+      : LOUPE_TRACK_WIDTH;
+
   const u = centUnit(decimals);
   const oneUsdc = pow10(decimals);
   const axisUsdc = Number(axisMaxAtomic) / Number(oneUsdc);
-  const mainPxPerUsdc = MAIN_TRACK_WIDTH / Math.max(axisUsdc, 0.01);
+  const mainPxPerUsdc = mainTrackPx / Math.max(axisUsdc, 0.01);
   const oneCentPxOnMain = mainPxPerUsdc * 0.01;
   const diffAtomic = T >= C ? T - C : C - T;
-  const diffPxOnMain = atomicToRatio(diffAtomic, axisMaxAtomic) * MAIN_TRACK_WIDTH;
+  const diffPxOnMain = atomicToRatio(diffAtomic, axisMaxAtomic) * mainTrackPx;
 
   // Show loupe whenever 1 cent is sub-pixel on the main ruler or markers are close (< 28px apart)
   const needsLoupe = oneCentPxOnMain < 1 || diffPxOnMain < 28;
@@ -90,6 +103,7 @@ export function computeLoupeGeometry(params: {
       windowMinAtomic: 0n,
       windowMaxAtomic: 0n,
       magnification: 1,
+      isMagnified: false,
       caption: '',
       combinedX: LOUPE_TRACK_LEFT,
       targetX: LOUPE_TRACK_LEFT,
@@ -128,8 +142,10 @@ export function computeLoupeGeometry(params: {
 
   const winSpanAtomic = winMax - winMin;
   const winSpanUsdc = Number(winSpanAtomic) / Number(oneUsdc);
-  const insetPxPerUsdc = LOUPE_TRACK_WIDTH / Math.max(winSpanUsdc, 0.001);
-  const magnification = Math.max(2, Math.round(insetPxPerUsdc / mainPxPerUsdc));
+  const insetPxPerUsdc = loupeTrackPx / Math.max(winSpanUsdc, 0.001);
+  const rawRatio = insetPxPerUsdc / mainPxPerUsdc;
+  const magnification = Math.round(rawRatio);
+  const isMagnified = rawRatio > 1 && magnification > 1;
 
   const combinedX = LOUPE_TRACK_LEFT + atomicToRatio(C - winMin, winSpanAtomic) * LOUPE_TRACK_WIDTH;
   const targetX = LOUPE_TRACK_LEFT + atomicToRatio(T - winMin, winSpanAtomic) * LOUPE_TRACK_WIDTH;
@@ -143,15 +159,37 @@ export function computeLoupeGeometry(params: {
       ? formatCompactFigure(winMax, decimals, { groupThousands: false, maxDecimals: 3 })
       : formatCentEditable(winMax, decimals);
 
+  const caption = isMagnified
+    ? `Magnified detail · ${magnification}× · ${lowStr}–${highStr} USDC`
+    : `Endpoint detail · ${lowStr}–${highStr} USDC`;
+
   return {
     visible: true,
     windowMinAtomic: winMin,
     windowMaxAtomic: winMax,
     magnification,
-    caption: `Magnified detail · ${magnification}× · ${lowStr}–${highStr} USDC`,
+    isMagnified,
+    caption,
     combinedX,
     targetX,
   };
+}
+
+function measureTrackCssPx(svg: SVGSVGElement | null, logicalTrackWidth: number, logicalSvgWidth: number): number | undefined {
+  if (!svg || !svg.isConnected) return undefined;
+  try {
+    const ctm = svg.getScreenCTM();
+    if (ctm && Number.isFinite(ctm.a) && ctm.a > 0) {
+      return logicalTrackWidth * ctm.a;
+    }
+  } catch {
+    // Fallback to bounding box if CTM unavailable
+  }
+  const rect = svg.getBoundingClientRect();
+  if (rect.width > 0) {
+    return (rect.width / logicalSvgWidth) * logicalTrackWidth;
+  }
+  return undefined;
 }
 
 export interface RulerRenderInput {
@@ -166,6 +204,31 @@ export interface RulerCallbacks {
   readonly onDragStart: () => void;
   readonly onTargetPreview: (targetAtomic: bigint) => void;
   readonly onTargetCommit: (targetAtomic: bigint) => void;
+  readonly onDragCancel?: () => void;
+}
+
+interface MainSvgNodes {
+  readonly svg: SVGSVGElement;
+  readonly unknownFill: SVGRectElement;
+  readonly privateFill: SVGRectElement;
+  readonly quoteFill: SVGRectElement;
+  readonly qBaselineGroup: SVGGElement;
+  readonly qBaselineDash: SVGLineElement;
+  readonly qBaselineTick: SVGLineElement;
+  readonly qBaselineText: SVGTextElement;
+  readonly axisMaxText: SVGTextElement;
+  readonly refLine: SVGLineElement;
+  readonly caliperGroup: SVGGElement;
+  readonly caliperBar: SVGLineElement;
+  readonly caliperLeftCap: SVGLineElement;
+  readonly caliperRightCap: SVGLineElement;
+  readonly targetGroup: SVGGElement;
+  readonly targetLine: SVGLineElement;
+  readonly targetCaret: SVGPolygonElement;
+  readonly refNameText: SVGTextElement;
+  readonly refValText: SVGTextElement;
+  readonly targetNameText: SVGTextElement;
+  readonly targetValText: SVGTextElement;
 }
 
 export class CalibratedRulerView {
@@ -177,10 +240,16 @@ export class CalibratedRulerView {
   private readonly callbacks: RulerCallbacks;
 
   private activePointerId: number | null = null;
+  private canDrag = false;
   private currentAxisMax: bigint = computeNiceAxisMax(pow10(CANONICAL_DECIMALS));
   private currentDecimals: number = CANONICAL_DECIMALS;
   private lastPreviewAtomic: bigint | null = null;
-  private mainSvg: SVGSVGElement | null = null;
+  private lastRenderInput: RulerRenderInput | null = null;
+
+  private mainNodes: MainSvgNodes | null = null;
+  private mobileLabelsEl: HTMLDivElement | null = null;
+  private loupeSvg: SVGSVGElement | null = null;
+  private resizeObserver: ResizeObserver | null = null;
 
   constructor(
     rulerStage: HTMLElement,
@@ -196,9 +265,29 @@ export class CalibratedRulerView {
     this.loupeCaption = loupeCaption;
     this.loupeHost = loupeHost;
     this.callbacks = callbacks;
+
+    this.attachHostPointerHandlers();
+    this.attachResizeObserver();
   }
 
-  private clientXToTargetAtomic(clientX: number, svg: SVGSVGElement): bigint {
+  private attachResizeObserver(): void {
+    const refresh = (): void => {
+      this.refreshLoupeMagnification();
+    };
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(refresh);
+      this.resizeObserver.observe(this.rulerStage);
+      this.resizeObserver.observe(this.mainHost);
+      this.resizeObserver.observe(this.loupePanel);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', refresh);
+    }
+  }
+
+  private clientXToTargetAtomic(clientX: number): bigint {
+    const svg = this.mainNodes?.svg;
+    if (!svg) return centUnit(this.currentDecimals);
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0) return centUnit(this.currentDecimals);
     const svgX = ((clientX - rect.left) / rect.width) * MAIN_SVG_WIDTH;
@@ -211,74 +300,115 @@ export class CalibratedRulerView {
     return pickedCents * u;
   }
 
-  private attachPointerHandlers(svg: SVGSVGElement, interactive: boolean): void {
-    if (!interactive) return;
+  private attachHostPointerHandlers(): void {
+    const finishDrag = (
+      pointerId: number,
+      mode: 'commit' | 'cancel',
+      clientX?: number,
+    ): void => {
+      if (this.activePointerId === null || this.activePointerId !== pointerId) return;
+      // Clear activePointerId FIRST so lostpointercapture fired by releasePointerCapture is a no-op
+      this.activePointerId = null;
+      window.removeEventListener('pointerup', onWindowPointerUp);
+      window.removeEventListener('pointercancel', onWindowPointerCancel);
 
-    svg.addEventListener('pointerdown', (event: PointerEvent) => {
-      if (event.button !== 0) return;
+      try {
+        if (this.mainHost.hasPointerCapture(pointerId)) {
+          this.mainHost.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if pointer capture was already lost
+      }
+
+      if (this.mainNodes) {
+        this.mainNodes.svg.setAttribute('data-dragging', 'false');
+      }
+
+      const preview = this.lastPreviewAtomic;
+      this.lastPreviewAtomic = null;
+
+      if (mode === 'cancel') {
+        if (this.callbacks.onDragCancel) {
+          this.callbacks.onDragCancel();
+        } else if (preview !== null) {
+          this.callbacks.onTargetCommit(preview);
+        }
+        return;
+      }
+
+      const finalVal =
+        preview ??
+        (clientX !== undefined ? this.clientXToTargetAtomic(clientX) : centUnit(this.currentDecimals));
+      this.callbacks.onTargetCommit(finalVal);
+    };
+
+    const onWindowPointerUp = (event: PointerEvent): void => {
+      finishDrag(event.pointerId, 'commit', event.clientX);
+    };
+
+    const onWindowPointerCancel = (event: PointerEvent): void => {
+      finishDrag(event.pointerId, 'cancel');
+    };
+
+    this.mainHost.addEventListener('pointerdown', (event: PointerEvent) => {
+      if (!this.canDrag || event.button !== 0 || !this.mainNodes) return;
+      if (this.mobileLabelsEl && this.mobileLabelsEl.contains(event.target as Node)) return;
+
       this.activePointerId = event.pointerId;
-      svg.setPointerCapture(event.pointerId);
-      svg.setAttribute('data-dragging', 'true');
+      try {
+        this.mainHost.setPointerCapture(event.pointerId);
+      } catch {
+        // Synthetic PointerEvents without active browser pointer may reject setPointerCapture;
+        // window listeners below still guarantee completion outside SVG.
+      }
+      window.addEventListener('pointerup', onWindowPointerUp);
+      window.addEventListener('pointercancel', onWindowPointerCancel);
+
+      this.mainNodes.svg.setAttribute('data-dragging', 'true');
       this.callbacks.onDragStart();
-      const next = this.clientXToTargetAtomic(event.clientX, svg);
+
+      const next = this.clientXToTargetAtomic(event.clientX);
       this.lastPreviewAtomic = next;
       this.callbacks.onTargetPreview(next);
     });
 
-    svg.addEventListener('pointermove', (event: PointerEvent) => {
+    this.mainHost.addEventListener('pointermove', (event: PointerEvent) => {
       if (this.activePointerId !== event.pointerId) return;
-      const next = this.clientXToTargetAtomic(event.clientX, svg);
+      const next = this.clientXToTargetAtomic(event.clientX);
       if (next !== this.lastPreviewAtomic) {
         this.lastPreviewAtomic = next;
         this.callbacks.onTargetPreview(next);
       }
     });
 
-    const finishDrag = (event: PointerEvent): void => {
-      if (this.activePointerId !== event.pointerId) return;
-      if (svg.hasPointerCapture(event.pointerId)) {
-        svg.releasePointerCapture(event.pointerId);
-      }
-      this.activePointerId = null;
-      svg.setAttribute('data-dragging', 'false');
-      const finalVal = this.lastPreviewAtomic ?? this.clientXToTargetAtomic(event.clientX, svg);
-      this.lastPreviewAtomic = null;
-      this.callbacks.onTargetCommit(finalVal);
-    };
+    this.mainHost.addEventListener('pointerup', (event: PointerEvent) => {
+      finishDrag(event.pointerId, 'commit', event.clientX);
+    });
 
-    svg.addEventListener('pointerup', finishDrag);
-    svg.addEventListener('pointercancel', finishDrag);
+    this.mainHost.addEventListener('pointercancel', (event: PointerEvent) => {
+      finishDrag(event.pointerId, 'cancel');
+    });
+
+    this.mainHost.addEventListener('lostpointercapture', (event: PointerEvent) => {
+      // Only acts if capture was lost unexpectedly without prior pointerup/pointercancel
+      finishDrag(event.pointerId, 'commit', event.clientX);
+    });
   }
 
-  render(input: RulerRenderInput): void {
-    const decimals = input.decimals ?? CANONICAL_DECIMALS;
-    this.currentAxisMax = input.axisMaxAtomic;
-    this.currentDecimals = decimals;
-
-    const { decision, axisMaxAtomic, quoteLabel } = input;
-    const P = decision.privateBalanceAtomic;
-    const Q = decision.quoteMinOutAtomic;
-    const C = decision.combinedAtomic;
-    const T = decision.targetAtomic;
-    const isCovered =
-      decision.status === 'lot_covers_target' || decision.status === 'already_covered';
-    const isShortfall = decision.status === 'shortfall';
-    const isUnknown = decision.status === 'unknown_balance';
-
-    const xOf = (val: bigint): number => {
-      const r = Math.max(0, Math.min(1, atomicToRatio(val, axisMaxAtomic)));
-      return MAIN_TRACK_LEFT + r * MAIN_TRACK_WIDTH;
-    };
+  private ensureMainNodes(): MainSvgNodes {
+    if (this.mainNodes && this.mainNodes.svg.isConnected) {
+      return this.mainNodes;
+    }
 
     const svg = svgEl('svg', {
       class: 'ruler-svg',
       viewBox: `0 0 ${MAIN_SVG_WIDTH} ${MAIN_SVG_HEIGHT}`,
       role: 'img',
       'aria-label': 'Calibrated proportional reserve measuring rule',
-      'data-dragging': input.isDragging ? 'true' : 'false',
+      'data-dragging': 'false',
     });
 
-    // 1. Track background bar
+    // 1. Track background bar (subtle tinted near-white matching --color-surface)
     svg.appendChild(
       svgEl('rect', {
         x: MAIN_TRACK_LEFT,
@@ -286,52 +416,40 @@ export class CalibratedRulerView {
         width: MAIN_TRACK_WIDTH,
         height: TRACK_H,
         rx: 2,
-        fill: '#ffffff',
+        fill: '#f8f9fc',
         stroke: '#d6d6e0',
         'stroke-width': 1,
       }),
     );
 
-    // 2. Proportional filled spans (P + Q) or muted Q-only reference when unknown
-    if (isUnknown && Q !== null && Q > 0n) {
-      const xQ = xOf(Q);
-      svg.appendChild(
-        svgEl('rect', {
-          x: MAIN_TRACK_LEFT,
-          y: TRACK_Y + 1,
-          width: Math.max(0, xQ - MAIN_TRACK_LEFT),
-          height: TRACK_H - 2,
-          fill: '#f1f1f6',
-        }),
-      );
-    } else if (P !== null && Q !== null && C !== null) {
-      const xP = xOf(P);
-      const xC = xOf(C);
-      if (P > 0n && xP > MAIN_TRACK_LEFT) {
-        svg.appendChild(
-          svgEl('rect', {
-            x: MAIN_TRACK_LEFT,
-            y: TRACK_Y + 1,
-            width: Math.max(0, xP - MAIN_TRACK_LEFT),
-            height: TRACK_H - 2,
-            fill: '#dfe0f7',
-          }),
-        );
-      }
-      if (xC > xP) {
-        svg.appendChild(
-          svgEl('rect', {
-            x: xP,
-            y: TRACK_Y + 1,
-            width: Math.max(0, xC - xP),
-            height: TRACK_H - 2,
-            fill: '#edecfb',
-          }),
-        );
-      }
-    }
+    // 2. Proportional filled spans (reused in place)
+    const unknownFill = svgEl('rect', {
+      x: MAIN_TRACK_LEFT,
+      y: TRACK_Y + 1,
+      width: 0,
+      height: TRACK_H - 2,
+      fill: '#f1f1f6',
+      display: 'none',
+    });
+    const privateFill = svgEl('rect', {
+      x: MAIN_TRACK_LEFT,
+      y: TRACK_Y + 1,
+      width: 0,
+      height: TRACK_H - 2,
+      fill: '#dfe0f7',
+      display: 'none',
+    });
+    const quoteFill = svgEl('rect', {
+      x: MAIN_TRACK_LEFT,
+      y: TRACK_Y + 1,
+      width: 0,
+      height: TRACK_H - 2,
+      fill: '#edecfb',
+      display: 'none',
+    });
+    svg.append(unknownFill, privateFill, quoteFill);
 
-    // 3. Center hairline + calibrated integer tick marks (<= 20 ticks for clarity)
+    // 3. Center hairline + calibrated integer tick marks (static)
     svg.appendChild(
       svgEl('line', {
         x1: MAIN_TRACK_LEFT,
@@ -359,50 +477,46 @@ export class CalibratedRulerView {
       );
     }
 
-    // 4. Separate Q-only baseline hairline below the bar when P > 0 (shows private balance delta)
-    if (P !== null && P > 0n && Q !== null && Q > 0n) {
-      const xQ = xOf(Q);
-      svg.appendChild(
-        svgEl('line', {
-          x1: MAIN_TRACK_LEFT,
-          y1: TRACK_Y + TRACK_H + 6,
-          x2: xQ.toFixed(2),
-          y2: TRACK_Y + TRACK_H + 6,
-          stroke: '#858596',
-          'stroke-width': 1.25,
-          'stroke-dasharray': '3 2',
-        }),
-      );
-      svg.appendChild(
-        svgEl('line', {
-          x1: xQ.toFixed(2),
-          y1: TRACK_Y + TRACK_H + 2,
-          x2: xQ.toFixed(2),
-          y2: TRACK_Y + TRACK_H + 10,
-          stroke: '#554e7b',
-          'stroke-width': 1.5,
-        }),
-      );
-      svg.appendChild(
-        svgEl(
-          'text',
-          {
-            x: Math.min(xQ + 6, MAIN_TRACK_RIGHT - 110).toFixed(2),
-            y: TRACK_Y + TRACK_H + 10,
-            fill: '#646472',
-            'font-size': 11,
-            'font-variant-numeric': 'tabular-nums',
-          },
-          `Quote only ${formatCompactFigure(Q, decimals, { maxDecimals: 3 })}`,
-        ),
-      );
-    }
+    // 4. Separate Q-only baseline hairline below the bar when P > 0
+    const qBaselineGroup = svgEl('g', { display: 'none' });
+    const qBaselineDash = svgEl('line', {
+      x1: MAIN_TRACK_LEFT,
+      y1: TRACK_Y + TRACK_H + 6,
+      x2: MAIN_TRACK_LEFT,
+      y2: TRACK_Y + TRACK_H + 6,
+      stroke: '#858596',
+      'stroke-width': 1.25,
+      'stroke-dasharray': '3 2',
+    });
+    const qBaselineTick = svgEl('line', {
+      x1: MAIN_TRACK_LEFT,
+      y1: TRACK_Y + TRACK_H + 2,
+      x2: MAIN_TRACK_LEFT,
+      y2: TRACK_Y + TRACK_H + 10,
+      stroke: '#554e7b',
+      'stroke-width': 1.5,
+    });
+    const qBaselineText = svgEl(
+      'text',
+      {
+        class: 'ruler-svg-label',
+        x: MAIN_TRACK_LEFT + 6,
+        y: TRACK_Y + TRACK_H + 10,
+        fill: '#646472',
+        'font-size': 11,
+        'font-variant-numeric': 'tabular-nums',
+      },
+      '',
+    );
+    qBaselineGroup.append(qBaselineDash, qBaselineTick, qBaselineText);
+    svg.appendChild(qBaselineGroup);
 
-    // 5. Axis end labels (0 and axisMax)
+    // 5. Axis end labels (hidden on narrow <=640px screens in favor of crisp HTML readout row)
     svg.appendChild(
       svgEl(
         'text',
         {
+          class: 'ruler-svg-label',
           x: MAIN_TRACK_LEFT,
           y: 80,
           fill: '#646472',
@@ -412,123 +526,395 @@ export class CalibratedRulerView {
         '0',
       ),
     );
+    const axisMaxText = svgEl(
+      'text',
+      {
+        class: 'ruler-svg-label',
+        x: MAIN_TRACK_RIGHT,
+        y: TRACK_Y - 12,
+        'text-anchor': 'end',
+        fill: '#646472',
+        'font-size': 12,
+        'font-variant-numeric': 'tabular-nums',
+      },
+      '',
+    );
+    svg.appendChild(axisMaxText);
 
-    const maxLabel = `${formatCompactFigure(axisMaxAtomic, decimals, { maxDecimals: 0 })} USDC`;
-    svg.appendChild(
-      svgEl(
-        'text',
-        {
-          x: MAIN_TRACK_RIGHT,
-          y: TRACK_Y - 12,
-          'text-anchor': 'end',
-          fill: '#646472',
-          'font-size': 12,
-          'font-variant-numeric': 'tabular-nums',
-        },
-        maxLabel,
-      ),
+    // 6. Pinned stationary reference hairline
+    const refLine = svgEl('line', {
+      x1: MAIN_TRACK_LEFT,
+      y1: TRACK_Y - 5,
+      x2: MAIN_TRACK_LEFT,
+      y2: TRACK_Y + TRACK_H + 5,
+      stroke: '#28253b',
+      'stroke-width': 1.75,
+      display: 'none',
+    });
+    svg.appendChild(refLine);
+
+    // 7. Persistent shortfall caliper bracket (transform & opacity animated at 180ms)
+    const caliperGroup = svgEl('g', { class: 'caliper-bracket' });
+    caliperGroup.style.opacity = '0';
+    caliperGroup.style.transform = `translateX(${MAIN_TRACK_LEFT}px)`;
+    const by = TRACK_Y - 12;
+    const caliperBar = svgEl('line', {
+      x1: 0,
+      y1: by,
+      x2: 0,
+      y2: by,
+      stroke: '#7c3b4c',
+      'stroke-width': 1.5,
+    });
+    const caliperLeftCap = svgEl('line', {
+      x1: 0,
+      y1: by - 4,
+      x2: 0,
+      y2: by + 4,
+      stroke: '#7c3b4c',
+      'stroke-width': 1.5,
+    });
+    const caliperRightCap = svgEl('line', {
+      x1: 0,
+      y1: by - 4,
+      x2: 0,
+      y2: by + 4,
+      stroke: '#7c3b4c',
+      'stroke-width': 1.5,
+    });
+    caliperGroup.append(caliperBar, caliperLeftCap, caliperRightCap);
+    svg.appendChild(caliperGroup);
+
+    // 8. Persistent movable Target marker (transform animated at 140ms)
+    const targetGroup = svgEl('g', {
+      class: 'marker-target-group marker-movable',
+      display: 'none',
+    });
+    const targetLine = svgEl('line', {
+      x1: 0,
+      y1: TRACK_Y - 6,
+      x2: 0,
+      y2: TRACK_Y + TRACK_H + 6,
+      stroke: '#28253b',
+      'stroke-width': 2.25,
+    });
+    const targetCaret = svgEl('polygon', {
+      points: '-6,22 6,22 0,30',
+      fill: '#28253b',
+    });
+    const targetHitRail = svgEl('rect', {
+      x: -16,
+      y: 16,
+      width: 32,
+      height: TRACK_H + 34,
+      fill: 'transparent',
+    });
+    targetGroup.append(targetLine, targetCaret, targetHitRail);
+    svg.appendChild(targetGroup);
+
+    // 9. Collision-safe marker readouts under the track (desktop SVG labels)
+    const refNameText = svgEl('text', {
+      class: 'ruler-svg-label',
+      x: MAIN_TRACK_LEFT,
+      y: 84,
+      fill: '#646472',
+      'font-size': 12,
+      display: 'none',
+    });
+    const refValText = svgEl('text', {
+      class: 'ruler-svg-label',
+      x: MAIN_TRACK_LEFT,
+      y: 99,
+      fill: '#28253b',
+      'font-size': 12,
+      'font-weight': 600,
+      'font-variant-numeric': 'tabular-nums',
+      display: 'none',
+    });
+    const targetNameText = svgEl('text', {
+      class: 'ruler-svg-label',
+      x: MAIN_TRACK_LEFT,
+      y: 84,
+      fill: '#646472',
+      'font-size': 12,
+      display: 'none',
+    });
+    const targetValText = svgEl('text', {
+      class: 'ruler-svg-label',
+      x: MAIN_TRACK_LEFT,
+      y: 99,
+      fill: '#28253b',
+      'font-size': 12,
+      'font-weight': 600,
+      'font-variant-numeric': 'tabular-nums',
+      display: 'none',
+    });
+    svg.append(refNameText, refValText, targetNameText, targetValText);
+
+    // Crisp HTML readout row rendered below SVG on narrow screens (<=640px) so text is never shrunk to 6px
+    const mobileLabels = document.createElement('div');
+    mobileLabels.className = 'ruler-mobile-labels';
+
+    this.mainHost.replaceChildren(svg, mobileLabels);
+    this.mobileLabelsEl = mobileLabels;
+
+    this.mainNodes = {
+      svg,
+      unknownFill,
+      privateFill,
+      quoteFill,
+      qBaselineGroup,
+      qBaselineDash,
+      qBaselineTick,
+      qBaselineText,
+      axisMaxText,
+      refLine,
+      caliperGroup,
+      caliperBar,
+      caliperLeftCap,
+      caliperRightCap,
+      targetGroup,
+      targetLine,
+      targetCaret,
+      refNameText,
+      refValText,
+      targetNameText,
+      targetValText,
+    };
+    return this.mainNodes;
+  }
+
+  private renderMobileLabels(params: {
+    axisMaxLabel: string;
+    refName: string | null;
+    refVal: string | null;
+    targetVal: string | null;
+    quoteOnlyStr: string | null;
+  }): void {
+    if (!this.mobileLabelsEl) return;
+    const frag = document.createDocumentFragment();
+
+    const scaleRow = document.createElement('div');
+    scaleRow.className = 'ruler-mobile-scale';
+    const zeroSpan = document.createElement('span');
+    zeroSpan.textContent = '0';
+    const maxSpan = document.createElement('span');
+    maxSpan.textContent = params.axisMaxLabel;
+    scaleRow.append(zeroSpan, maxSpan);
+    frag.appendChild(scaleRow);
+
+    if (params.refName && params.refVal) {
+      const readoutsRow = document.createElement('div');
+      readoutsRow.className = 'ruler-mobile-readouts';
+
+      const refItem = document.createElement('span');
+      refItem.className = 'ruler-mobile-item';
+      const refStrong = document.createElement('strong');
+      refStrong.textContent = params.refVal;
+      refItem.append(`${params.refName} `, refStrong);
+      readoutsRow.appendChild(refItem);
+
+      if (params.targetVal) {
+        const targetItem = document.createElement('span');
+        targetItem.className = 'ruler-mobile-item';
+        const targetStrong = document.createElement('strong');
+        targetStrong.textContent = params.targetVal;
+        targetItem.append('Target ', targetStrong);
+        readoutsRow.appendChild(targetItem);
+      }
+
+      if (params.quoteOnlyStr) {
+        const quoteOnlyItem = document.createElement('span');
+        quoteOnlyItem.className = 'ruler-mobile-item';
+        quoteOnlyItem.textContent = params.quoteOnlyStr;
+        readoutsRow.appendChild(quoteOnlyItem);
+      }
+
+      frag.appendChild(readoutsRow);
+    }
+
+    this.mobileLabelsEl.replaceChildren(frag);
+  }
+
+  refreshLoupeMagnification(): void {
+    if (!this.lastRenderInput || !this.mainNodes) return;
+    const { decision, axisMaxAtomic, quoteLabel } = this.lastRenderInput;
+    const decimals = this.lastRenderInput.decimals ?? CANONICAL_DECIMALS;
+    const C = decision.combinedAtomic;
+    const T = decision.targetAtomic;
+
+    const mainTrackCssPx = measureTrackCssPx(this.mainNodes.svg, MAIN_TRACK_WIDTH, MAIN_SVG_WIDTH);
+    const loupeTrackCssPx = measureTrackCssPx(this.loupeSvg, LOUPE_TRACK_WIDTH, LOUPE_SVG_WIDTH);
+
+    const loupe = computeLoupeGeometry({
+      combinedAtomic: C,
+      targetAtomic: T,
+      axisMaxAtomic,
+      decimals,
+      mainTrackCssPx,
+      loupeTrackCssPx,
+    });
+
+    if (loupe.visible && C !== null && T !== null) {
+      this.rulerStage.setAttribute('data-loupe', 'visible');
+      this.loupePanel.hidden = false;
+      this.loupeCaption.textContent = loupe.caption;
+      this.renderLoupeSvg(loupe, decision, quoteLabel, decimals);
+
+      // Re-measure once after layout so first paint matches exact getScreenCTM() scale
+      const postMainPx = measureTrackCssPx(this.mainNodes.svg, MAIN_TRACK_WIDTH, MAIN_SVG_WIDTH);
+      const postLoupePx = measureTrackCssPx(this.loupeSvg, LOUPE_TRACK_WIDTH, LOUPE_SVG_WIDTH);
+      if (
+        postMainPx !== undefined &&
+        postLoupePx !== undefined &&
+        (postMainPx !== mainTrackCssPx || postLoupePx !== loupeTrackCssPx)
+      ) {
+        const exactLoupe = computeLoupeGeometry({
+          combinedAtomic: C,
+          targetAtomic: T,
+          axisMaxAtomic,
+          decimals,
+          mainTrackCssPx: postMainPx,
+          loupeTrackCssPx: postLoupePx,
+        });
+        this.loupeCaption.textContent = exactLoupe.caption;
+        this.loupeSvg?.setAttribute('aria-label', exactLoupe.caption);
+      }
+    } else {
+      this.rulerStage.setAttribute('data-loupe', 'hidden');
+      this.loupePanel.hidden = true;
+      this.loupeSvg = null;
+      this.loupeHost.replaceChildren();
+    }
+  }
+
+  render(input: RulerRenderInput): void {
+    const decimals = input.decimals ?? CANONICAL_DECIMALS;
+    this.currentAxisMax = input.axisMaxAtomic;
+    this.currentDecimals = decimals;
+    this.lastRenderInput = input;
+
+    const nodes = this.ensureMainNodes();
+    const { decision, axisMaxAtomic, quoteLabel } = input;
+    const P = decision.privateBalanceAtomic;
+    const Q = decision.quoteMinOutAtomic;
+    const C = decision.combinedAtomic;
+    const T = decision.targetAtomic;
+    const isCovered =
+      decision.status === 'lot_covers_target' || decision.status === 'already_covered';
+    const isShortfall = decision.status === 'shortfall';
+    const isUnknown = decision.status === 'unknown_balance';
+
+    this.canDrag =
+      decision.status !== 'stale' &&
+      decision.status !== 'confidential_unavailable' &&
+      decision.quoteMinOutAtomic !== null;
+
+    nodes.svg.setAttribute(
+      'data-dragging',
+      input.isDragging || this.activePointerId !== null ? 'true' : 'false',
     );
 
-    // 6. Pinned stationary reference hairline (C = P + Q, or Q when unknown)
+    const xOf = (val: bigint): number => {
+      const r = Math.max(0, Math.min(1, atomicToRatio(val, axisMaxAtomic)));
+      return MAIN_TRACK_LEFT + r * MAIN_TRACK_WIDTH;
+    };
+
+    // 2. Proportional filled spans
+    if (isUnknown && Q !== null && Q > 0n) {
+      const xQ = xOf(Q);
+      nodes.unknownFill.setAttribute('x', String(MAIN_TRACK_LEFT));
+      nodes.unknownFill.setAttribute('width', String(Math.max(0, xQ - MAIN_TRACK_LEFT)));
+      nodes.unknownFill.removeAttribute('display');
+      nodes.privateFill.setAttribute('display', 'none');
+      nodes.quoteFill.setAttribute('display', 'none');
+    } else if (P !== null && Q !== null && C !== null) {
+      nodes.unknownFill.setAttribute('display', 'none');
+      const xP = xOf(P);
+      const xC = xOf(C);
+      if (P > 0n && xP > MAIN_TRACK_LEFT) {
+        nodes.privateFill.setAttribute('x', String(MAIN_TRACK_LEFT));
+        nodes.privateFill.setAttribute('width', String(Math.max(0, xP - MAIN_TRACK_LEFT)));
+        nodes.privateFill.removeAttribute('display');
+      } else {
+        nodes.privateFill.setAttribute('display', 'none');
+      }
+      if (xC > xP) {
+        nodes.quoteFill.setAttribute('x', xP.toFixed(2));
+        nodes.quoteFill.setAttribute('width', Math.max(0, xC - xP).toFixed(2));
+        nodes.quoteFill.removeAttribute('display');
+      } else {
+        nodes.quoteFill.setAttribute('display', 'none');
+      }
+    } else {
+      nodes.unknownFill.setAttribute('display', 'none');
+      nodes.privateFill.setAttribute('display', 'none');
+      nodes.quoteFill.setAttribute('display', 'none');
+    }
+
+    // 4. Separate Q-only baseline hairline below the bar when P > 0
+    let quoteOnlyStr: string | null = null;
+    if (P !== null && P > 0n && Q !== null && Q > 0n) {
+      const xQ = xOf(Q);
+      quoteOnlyStr = `Quote only ${formatCompactFigure(Q, decimals, { maxDecimals: 3 })}`;
+      nodes.qBaselineDash.setAttribute('x2', xQ.toFixed(2));
+      nodes.qBaselineTick.setAttribute('x1', xQ.toFixed(2));
+      nodes.qBaselineTick.setAttribute('x2', xQ.toFixed(2));
+      nodes.qBaselineText.setAttribute('x', Math.min(xQ + 6, MAIN_TRACK_RIGHT - 110).toFixed(2));
+      nodes.qBaselineText.textContent = quoteOnlyStr;
+      nodes.qBaselineGroup.removeAttribute('display');
+    } else {
+      nodes.qBaselineGroup.setAttribute('display', 'none');
+    }
+
+    // 5. Axis max label
+    const maxLabel = `${formatCompactFigure(axisMaxAtomic, decimals, { maxDecimals: 0 })} USDC`;
+    nodes.axisMaxText.textContent = maxLabel;
+
+    // 6. Pinned stationary reference hairline
     const refAtomic = C ?? (isUnknown ? Q : null);
     const xRef = refAtomic !== null ? xOf(refAtomic) : null;
     if (xRef !== null && refAtomic !== null) {
-      svg.appendChild(
-        svgEl('line', {
-          x1: xRef.toFixed(2),
-          y1: TRACK_Y - 5,
-          x2: xRef.toFixed(2),
-          y2: TRACK_Y + TRACK_H + 5,
-          stroke: isUnknown ? '#858596' : '#28253b',
-          'stroke-width': 1.75,
-        }),
-      );
+      nodes.refLine.setAttribute('x1', xRef.toFixed(2));
+      nodes.refLine.setAttribute('x2', xRef.toFixed(2));
+      nodes.refLine.setAttribute('stroke', isUnknown ? '#858596' : '#28253b');
+      nodes.refLine.removeAttribute('display');
+    } else {
+      nodes.refLine.setAttribute('display', 'none');
     }
 
-    // 7. Shortfall caliper bracket on main scale when gap is visually wide enough
+    // 7. Shortfall caliper bracket (persistent node: transform + opacity 180ms transition)
     const xT = T !== null ? xOf(T) : null;
     if (isShortfall && xRef !== null && xT !== null && xT - xRef >= 6) {
-      const bracketGroup = svgEl('g', { class: 'caliper-bracket' });
-      const by = TRACK_Y - 12;
-      bracketGroup.appendChild(
-        svgEl('line', {
-          x1: xRef.toFixed(2),
-          y1: by,
-          x2: xT.toFixed(2),
-          y2: by,
-          stroke: '#7c3b4c',
-          'stroke-width': 1.5,
-        }),
-      );
-      bracketGroup.appendChild(
-        svgEl('line', {
-          x1: xRef.toFixed(2),
-          y1: by - 4,
-          x2: xRef.toFixed(2),
-          y2: by + 4,
-          stroke: '#7c3b4c',
-          'stroke-width': 1.5,
-        }),
-      );
-      bracketGroup.appendChild(
-        svgEl('line', {
-          x1: xT.toFixed(2),
-          y1: by - 4,
-          x2: xT.toFixed(2),
-          y2: by + 4,
-          stroke: '#7c3b4c',
-          'stroke-width': 1.5,
-        }),
-      );
-      svg.appendChild(bracketGroup);
+      const spanPx = xT - xRef;
+      nodes.caliperBar.setAttribute('x2', spanPx.toFixed(2));
+      nodes.caliperRightCap.setAttribute('x1', spanPx.toFixed(2));
+      nodes.caliperRightCap.setAttribute('x2', spanPx.toFixed(2));
+      nodes.caliperGroup.style.transform = `translateX(${xRef.toFixed(2)}px)`;
+      nodes.caliperGroup.style.opacity = '1';
+    } else {
+      nodes.caliperGroup.style.opacity = '0';
     }
 
-    // 8. Movable Target line with crisp geometric notch/caret handle (transform-based 140ms motion)
+    // 8. Persistent movable Target marker (transform-only 140ms transition)
     if (xT !== null && T !== null) {
       const targetColor = isCovered ? '#376d53' : isShortfall ? '#7c3b4c' : '#28253b';
-      const targetGroup = svgEl('g', {
-        class: 'marker-target-group marker-movable',
-      });
-      targetGroup.style.transform = `translateX(${xT.toFixed(2)}px)`;
-
-      // Vertical movable hairline at local x = 0
-      targetGroup.appendChild(
-        svgEl('line', {
-          x1: 0,
-          y1: TRACK_Y - 6,
-          x2: 0,
-          y2: TRACK_Y + TRACK_H + 6,
-          stroke: targetColor,
-          'stroke-width': 2.25,
-        }),
-      );
-
-      // Distinct geometric downward notch/caret handle above track (non-color affordance)
-      targetGroup.appendChild(
-        svgEl('polygon', {
-          points: '-6,22 6,22 0,30',
-          fill: targetColor,
-        }),
-      );
-
-      // Wide invisible hit-target rail for comfortable dragging
-      targetGroup.appendChild(
-        svgEl('rect', {
-          x: -16,
-          y: 16,
-          width: 32,
-          height: TRACK_H + 34,
-          fill: 'transparent',
-        }),
-      );
-
-      svg.appendChild(targetGroup);
+      nodes.targetGroup.removeAttribute('display');
+      nodes.targetGroup.style.transform = `translateX(${xT.toFixed(2)}px)`;
+      nodes.targetLine.setAttribute('stroke', targetColor);
+      nodes.targetCaret.setAttribute('fill', targetColor);
+    } else {
+      nodes.targetGroup.setAttribute('display', 'none');
     }
 
-    // 9. Collision-safe marker readouts under the track
+    // 9. Collision-safe marker readouts under the track (desktop SVG + mobile HTML)
+    let refName: string | null = null;
+    let refVal: string | null = null;
+    let targetVal: string | null = null;
+
     if (xRef !== null && refAtomic !== null) {
-      const refName = P !== null && P > 0n ? 'Combined P+Q' : quoteLabel;
-      const refVal = formatCompactFigure(refAtomic, decimals, { maxDecimals: 4 });
+      refName = P !== null && P > 0n ? 'Combined P+Q' : quoteLabel;
+      refVal = formatCompactFigure(refAtomic, decimals, { maxDecimals: 4 });
       const collideWithTarget = xT !== null && Math.abs(xT - xRef) < 110;
       const refAnchor = collideWithTarget
         ? xT !== null && xRef <= xT
@@ -542,34 +928,17 @@ export class CalibratedRulerView {
       const refOffsetX = collideWithTarget ? (xT !== null && xRef <= xT ? -8 : 8) : 0;
       const labelY = P !== null && P > 0n ? 94 : 84;
 
-      svg.appendChild(
-        svgEl(
-          'text',
-          {
-            x: (xRef + refOffsetX).toFixed(2),
-            y: labelY,
-            'text-anchor': refAnchor,
-            fill: '#646472',
-            'font-size': 12,
-          },
-          refName,
-        ),
-      );
-      svg.appendChild(
-        svgEl(
-          'text',
-          {
-            x: (xRef + refOffsetX).toFixed(2),
-            y: labelY + 15,
-            'text-anchor': refAnchor,
-            fill: '#28253b',
-            'font-size': 12,
-            'font-weight': 600,
-            'font-variant-numeric': 'tabular-nums',
-          },
-          refVal,
-        ),
-      );
+      nodes.refNameText.setAttribute('x', (xRef + refOffsetX).toFixed(2));
+      nodes.refNameText.setAttribute('y', String(labelY));
+      nodes.refNameText.setAttribute('text-anchor', refAnchor);
+      nodes.refNameText.textContent = refName;
+      nodes.refNameText.removeAttribute('display');
+
+      nodes.refValText.setAttribute('x', (xRef + refOffsetX).toFixed(2));
+      nodes.refValText.setAttribute('y', String(labelY + 15));
+      nodes.refValText.setAttribute('text-anchor', refAnchor);
+      nodes.refValText.textContent = refVal;
+      nodes.refValText.removeAttribute('display');
 
       if (xT !== null && T !== null) {
         const targetAnchor = collideWithTarget
@@ -582,67 +951,40 @@ export class CalibratedRulerView {
               ? 'start'
               : 'middle';
         const targetOffsetX = collideWithTarget ? (xT >= xRef ? 8 : -8) : 0;
-        const targetVal = formatCentEditable(T, decimals);
+        targetVal = formatCentEditable(T, decimals);
 
-        svg.appendChild(
-          svgEl(
-            'text',
-            {
-              x: (xT + targetOffsetX).toFixed(2),
-              y: labelY,
-              'text-anchor': targetAnchor,
-              fill: '#646472',
-              'font-size': 12,
-            },
-            'Target',
-          ),
-        );
-        svg.appendChild(
-          svgEl(
-            'text',
-            {
-              x: (xT + targetOffsetX).toFixed(2),
-              y: labelY + 15,
-              'text-anchor': targetAnchor,
-              fill: '#28253b',
-              'font-size': 12,
-              'font-weight': 600,
-              'font-variant-numeric': 'tabular-nums',
-            },
-            targetVal,
-          ),
-        );
+        nodes.targetNameText.setAttribute('x', (xT + targetOffsetX).toFixed(2));
+        nodes.targetNameText.setAttribute('y', String(labelY));
+        nodes.targetNameText.setAttribute('text-anchor', targetAnchor);
+        nodes.targetNameText.textContent = 'Target';
+        nodes.targetNameText.removeAttribute('display');
+
+        nodes.targetValText.setAttribute('x', (xT + targetOffsetX).toFixed(2));
+        nodes.targetValText.setAttribute('y', String(labelY + 15));
+        nodes.targetValText.setAttribute('text-anchor', targetAnchor);
+        nodes.targetValText.textContent = targetVal;
+        nodes.targetValText.removeAttribute('display');
+      } else {
+        nodes.targetNameText.setAttribute('display', 'none');
+        nodes.targetValText.setAttribute('display', 'none');
       }
+    } else {
+      nodes.refNameText.setAttribute('display', 'none');
+      nodes.refValText.setAttribute('display', 'none');
+      nodes.targetNameText.setAttribute('display', 'none');
+      nodes.targetValText.setAttribute('display', 'none');
     }
 
-    // Attach pointer drag when live comparison is active
-    const canDrag =
-      decision.status !== 'stale' &&
-      decision.status !== 'confidential_unavailable' &&
-      decision.quoteMinOutAtomic !== null;
-    this.attachPointerHandlers(svg, canDrag);
-
-    this.mainSvg = svg;
-    this.mainHost.replaceChildren(svg);
-
-    // 10. Render dynamic truthful magnified loupe
-    const loupe = computeLoupeGeometry({
-      combinedAtomic: C,
-      targetAtomic: T,
-      axisMaxAtomic,
-      decimals,
+    this.renderMobileLabels({
+      axisMaxLabel: maxLabel,
+      refName,
+      refVal,
+      targetVal,
+      quoteOnlyStr,
     });
 
-    if (loupe.visible && C !== null && T !== null) {
-      this.rulerStage.setAttribute('data-loupe', 'visible');
-      this.loupePanel.hidden = false;
-      this.loupeCaption.textContent = loupe.caption;
-      this.renderLoupeSvg(loupe, decision, quoteLabel, decimals);
-    } else {
-      this.rulerStage.setAttribute('data-loupe', 'hidden');
-      this.loupePanel.hidden = true;
-      this.loupeHost.replaceChildren();
-    }
+    // 10. Render dynamic truthful magnified loupe using real rendered CSS pixels
+    this.refreshLoupeMagnification();
   }
 
   private renderLoupeSvg(
@@ -665,7 +1007,8 @@ export class CalibratedRulerView {
       'aria-label': loupe.caption,
     });
 
-    const barY = 30;
+    // Shifted down 6px from 30 -> 36 so caliper bracket sits cleanly ~5px above the Target caret
+    const barY = 36;
     const barH = 22;
 
     // Base rail
@@ -721,7 +1064,7 @@ export class CalibratedRulerView {
       }),
     );
 
-    // Movable target line with geometric caret notch
+    // Movable target line with geometric caret notch (top edge at barY - 10 = 26)
     const targetColor = isCovered ? '#376d53' : isShortfall ? '#7c3b4c' : '#28253b';
     svg.appendChild(
       svgEl('line', {
@@ -740,11 +1083,12 @@ export class CalibratedRulerView {
       }),
     );
 
-    // Caliper bracket between C and T with explicit label
+    // Caliper bracket between C and T: ALWAYS uses combinedDiffDisplay (C - T), raised cleanly above caret
     const x1 = Math.min(loupe.combinedX, loupe.targetX);
     const x2 = Math.max(loupe.combinedX, loupe.targetX);
-    if (x2 - x1 >= 2 && decision.diffDisplay && decision.deltaAtomic !== 0n) {
-      const bracketY = 17;
+    const spanDiff = decision.combinedDiffDisplay ?? decision.diffDisplay;
+    if (x2 - x1 >= 2 && spanDiff && decision.deltaAtomic !== null && decision.deltaAtomic !== 0n) {
+      const bracketY = 18; // end-caps span 15..21, leaving 5px clear air above caret top at 26
       const bracketStroke = isShortfall ? '#7c3b4c' : '#376d53';
       svg.appendChild(
         svgEl('line', {
@@ -778,8 +1122,8 @@ export class CalibratedRulerView {
       );
       const midX = (x1 + x2) / 2;
       const bracketLabel = isCovered
-        ? `${decision.diffDisplay.display} spare`
-        : decision.diffDisplay.display;
+        ? `${spanDiff.display} spare`
+        : spanDiff.display;
       svg.appendChild(
         svgEl(
           'text',
@@ -813,7 +1157,7 @@ export class CalibratedRulerView {
         'text',
         {
           x: LOUPE_TRACK_LEFT,
-          y: 72,
+          y: 78,
           fill: '#28253b',
           'font-size': 12,
           'font-weight': 600,
@@ -827,7 +1171,7 @@ export class CalibratedRulerView {
         'text',
         {
           x: LOUPE_TRACK_LEFT,
-          y: 86,
+          y: 92,
           fill: '#646472',
           'font-size': 11,
         },
@@ -840,7 +1184,7 @@ export class CalibratedRulerView {
         'text',
         {
           x: LOUPE_TRACK_RIGHT,
-          y: 72,
+          y: 78,
           'text-anchor': 'end',
           fill: '#28253b',
           'font-size': 12,
@@ -855,7 +1199,7 @@ export class CalibratedRulerView {
         'text',
         {
           x: LOUPE_TRACK_RIGHT,
-          y: 86,
+          y: 92,
           'text-anchor': 'end',
           fill: '#646472',
           'font-size': 11,
@@ -864,10 +1208,20 @@ export class CalibratedRulerView {
       ),
     );
 
+    this.loupeSvg = svg;
     this.loupeHost.replaceChildren(svg);
   }
 
   getMainSvg(): SVGSVGElement | null {
-    return this.mainSvg;
+    return this.mainNodes?.svg ?? null;
+  }
+
+  getLoupeSvg(): SVGSVGElement | null {
+    return this.loupeSvg;
+  }
+
+  destroy(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 }

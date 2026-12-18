@@ -14,12 +14,13 @@ import {
   evaluateCover,
 } from '../../src/domain/cover.ts';
 import { buildLocalLimitOrderPreview } from '../../src/domain/order-preview.ts';
-import { NetworkPolicy } from '../../src/net/policy.ts';
+import { NetworkPolicy, ONE_CLICK_ORIGIN } from '../../src/net/policy.ts';
 import {
   CANONICAL_BSC_ASSETS,
   validatePrivateBalances,
   validateTokensCatalog,
 } from '../../src/net/validate.ts';
+import { attachTargetInputHandlers } from '../../src/ui/target-input.ts';
 
 const USDC_ID = CANONICAL_BSC_ASSETS.USDC.assetId;
 const BNB_ID = CANONICAL_BSC_ASSETS.BNB.assetId;
@@ -99,28 +100,86 @@ test('T07: P=0, Q=43.455, T=43.46 is short by 0.005 (<0.01 USDC)', () => {
   assert.equal(d.zeroPrivateBalance, true);
 });
 
-test('T08: stepping down one cent from T07 flips to 0.005 spare with 0 fetches', () => {
-  let fetches = 0;
+function createMockInputElement(initialValue = ''): HTMLInputElement {
+  const target = new EventTarget();
+  const styles = new Map<string, string>();
+  const mock = {
+    value: initialValue,
+    style: {
+      setProperty(k: string, v: string) {
+        styles.set(k, v);
+      },
+      getPropertyValue(k: string) {
+        return styles.get(k) ?? '';
+      },
+    },
+    addEventListener: target.addEventListener.bind(target),
+    removeEventListener: target.removeEventListener.bind(target),
+    dispatchEvent: target.dispatchEvent.bind(target),
+  };
+  return mock as unknown as HTMLInputElement;
+}
+
+test('T08: stepping down one cent from T07 via real input keydown flips to 0.005 spare with 0 fetches on active policy', async () => {
+  let fetchCalls = 0;
   const policy = new NetworkPolicy(async () => {
-    fetches += 1;
-    throw new Error('Must not fetch');
+    fetchCalls += 1;
+    return new Response(
+      JSON.stringify([
+        { blockchain: 'bsc', symbol: 'BNB', assetId: BNB_ID, decimals: 18 },
+        { blockchain: 'bsc', symbol: 'USDC', assetId: USDC_ID, decimals: 18 },
+        { blockchain: 'bsc', symbol: 'USDT', assetId: USDT_ID, decimals: 18 },
+      ]),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
   });
+
+  // Execute a real snapshot request through policy first, then mark baseline
+  await policy.requestJson({ method: 'GET', url: `${ONE_CLICK_ORIGIN}/v0/tokens` });
+  assert.equal(fetchCalls, 1);
   policy.markSnapshotRequestBaseline();
 
   const Q = parseDecimalToAtomic('43.455', 18)!;
-  const T = parseDecimalToAtomic('43.46', 18)! - centUnit(18);
-  assert.equal(T, parseDecimalToAtomic('43.45', 18));
+  let currentT: bigint | null = parseDecimalToAtomic('43.46', 18)!;
+  let committedT: bigint | null = currentT;
+  const inputEl = createMockInputElement('43.46');
 
-  const d = evaluateCover({
-    privateBalanceAtomic: 0n,
-    quoteMinOutAtomic: Q,
-    targetAtomic: T,
+  const handle = attachTargetInputHandlers(inputEl, {
+    getDecimals: () => 18,
+    getCurrentTarget: () => currentT,
+    getLastCommittedTarget: () => committedT,
+    onValidLiveValue: (_raw, atomic) => {
+      currentT = atomic;
+    },
+    onInvalidLiveValue: () => {},
+    onStepOrCommit: (atomic) => {
+      currentT = atomic;
+      committedT = atomic;
+    },
+    onRevert: (atomic) => {
+      currentT = atomic;
+    },
   });
-  assert.equal(d.status, 'lot_covers_target');
-  assert.equal(d.deltaAtomic, parseDecimalToAtomic('0.005', 18));
-  assert.equal(d.diffDisplay?.display, '<0.01 USDC');
-  assert.equal(d.diffDisplay?.exact, '0.005 USDC');
-  assert.equal(fetches, 0);
+
+  const before = evaluateCover({ privateBalanceAtomic: 0n, quoteMinOutAtomic: Q, targetAtomic: currentT });
+  assert.equal(before.status, 'shortfall');
+
+  const keyEvt = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+    key: 'ArrowDown',
+    shiftKey: false,
+    isComposing: false,
+    keyCode: 40,
+  });
+  inputEl.dispatchEvent(keyEvt);
+  handle.destroy();
+
+  assert.equal(currentT, parseDecimalToAtomic('43.45', 18));
+  const after = evaluateCover({ privateBalanceAtomic: 0n, quoteMinOutAtomic: Q, targetAtomic: currentT });
+  assert.equal(after.status, 'lot_covers_target');
+  assert.equal(after.deltaAtomic, parseDecimalToAtomic('0.005', 18));
+  assert.equal(after.diffDisplay?.display, '<0.01 USDC');
+  assert.equal(after.diffDisplay?.exact, '0.005 USDC');
+  assert.equal(fetchCalls, 1, 'No additional fetch allowed on ArrowDown step');
   assert.equal(policy.getRequestsSinceSnapshot(), 0);
 });
 
@@ -138,10 +197,10 @@ test('T09: P+Q == T is covered with zero difference', () => {
   assert.equal(d.diffDisplay?.display, '0 USDC');
 });
 
-test('T10: P == T returns Already covered and no limit order draft', () => {
-  const P = parseDecimalToAtomic('45', 18)!;
+test('T10: P == T returns Already covered, separates private vs combined surplus, and preserves privateBalanceChangesResult (P1-2)', () => {
+  const P = parseDecimalToAtomic('50', 18)!;
   const Q = parseDecimalToAtomic('43.455', 18)!;
-  const T = parseDecimalToAtomic('45', 18)!;
+  const T = parseDecimalToAtomic('50', 18)!;
   const d = evaluateCover({
     privateBalanceAtomic: P,
     quoteMinOutAtomic: Q,
@@ -150,6 +209,28 @@ test('T10: P == T returns Already covered and no limit order draft', () => {
   assert.equal(d.status, 'already_covered');
   assert.equal(d.requiredFromLotAtomic, 0n);
   assert.equal(d.hasLimitOrderDraft, false);
+  // Private-only surplus is P - T = 0, while combined surplus C - T = 43.455
+  assert.equal(d.privateSurplusAtomic, 0n);
+  assert.equal(d.privateSurplusDisplay?.display, '0 USDC');
+  assert.equal(d.deltaAtomic, Q);
+  assert.equal(d.combinedDiffDisplay?.display, '43.45 USDC');
+  assert.equal(d.diffDisplay?.display, '43.45 USDC');
+  assert.notEqual(d.combinedDiffDisplay?.display, '0 USDC');
+  // Because Q (43.455) < T (50) <= C (93.455), privateBalanceChangesResult MUST be true
+  assert.equal(d.privateBalanceChangesResult, true);
+
+  // When T <= Q (e.g. P=50, Q=43.455, T=40), privateBalanceChangesResult MUST be false
+  const d2 = evaluateCover({
+    privateBalanceAtomic: P,
+    quoteMinOutAtomic: Q,
+    targetAtomic: parseDecimalToAtomic('40', 18)!,
+  });
+  assert.equal(d2.status, 'already_covered');
+  assert.equal(d2.privateSurplusAtomic, parseDecimalToAtomic('10', 18));
+  assert.equal(d2.privateSurplusDisplay?.display, '10.00 USDC');
+  assert.equal(d2.deltaAtomic, parseDecimalToAtomic('53.455', 18));
+  assert.equal(d2.privateBalanceChangesResult, false);
+
   const draft = buildLocalLimitOrderPreview({
     requiredUsdcAtomic: d.requiredFromLotAtomic ?? 0n,
     baseAssetId: BNB_ID,

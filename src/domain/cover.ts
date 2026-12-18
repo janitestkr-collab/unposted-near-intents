@@ -125,6 +125,9 @@ export interface CoverDecision {
   requiredFromLotAtomic: bigint | null;
   deltaAtomic: bigint | null;
   diffDisplay: DiffDisplay | null;
+  combinedDiffDisplay: DiffDisplay | null;
+  privateSurplusAtomic: bigint | null;
+  privateSurplusDisplay: DiffDisplay | null;
   privateBalanceChangesResult: boolean;
   zeroPrivateBalance: boolean;
   publicOnlyShortfallAtomic: bigint | null;
@@ -149,6 +152,9 @@ export function evaluateCover(input: CoverInput): CoverDecision {
       requiredFromLotAtomic: null,
       deltaAtomic: null,
       diffDisplay: null,
+      combinedDiffDisplay: null,
+      privateSurplusAtomic: null,
+      privateSurplusDisplay: null,
       privateBalanceChangesResult: false,
       zeroPrivateBalance: P === 0n,
       publicOnlyShortfallAtomic: null,
@@ -168,6 +174,9 @@ export function evaluateCover(input: CoverInput): CoverDecision {
       requiredFromLotAtomic: null,
       deltaAtomic: null,
       diffDisplay: null,
+      combinedDiffDisplay: null,
+      privateSurplusAtomic: null,
+      privateSurplusDisplay: null,
       privateBalanceChangesResult: false,
       zeroPrivateBalance: P === 0n,
       publicOnlyShortfallAtomic: null,
@@ -187,6 +196,9 @@ export function evaluateCover(input: CoverInput): CoverDecision {
       requiredFromLotAtomic: null,
       deltaAtomic: null,
       diffDisplay: null,
+      combinedDiffDisplay: null,
+      privateSurplusAtomic: null,
+      privateSurplusDisplay: null,
       privateBalanceChangesResult: false,
       zeroPrivateBalance: false,
       publicOnlyShortfallAtomic: Q !== null && T !== null && T > Q ? T - Q : null,
@@ -206,6 +218,9 @@ export function evaluateCover(input: CoverInput): CoverDecision {
       requiredFromLotAtomic: null,
       deltaAtomic: null,
       diffDisplay: null,
+      combinedDiffDisplay: null,
+      privateSurplusAtomic: null,
+      privateSurplusDisplay: null,
       privateBalanceChangesResult: false,
       zeroPrivateBalance: P === 0n,
       publicOnlyShortfallAtomic: null,
@@ -222,21 +237,29 @@ export function evaluateCover(input: CoverInput): CoverDecision {
 
   if (P >= T) {
     const spareFromPrivate = P - T;
-    const diff = formatDiffDisplay(spareFromPrivate, decimals, 'spare');
+    const privateSurplusDisplay = formatDiffDisplay(spareFromPrivate, decimals, 'spare');
+    const combinedDiffDisplay = formatDiffDisplay(D, decimals, 'spare');
+    const baseSubline =
+      spareFromPrivate === 0n
+        ? 'No swap needed. Private balance matches the target.'
+        : `No swap needed. ${privateSurplusDisplay.display} above target in private balance.`;
     return {
       status: 'already_covered',
       headline: 'Already covered',
-      subline: spareFromPrivate === 0n
-        ? 'No swap needed. Private balance matches the target.'
-        : `No swap needed. ${diff.display} above target in private balance.`,
+      subline: privateBalanceChangesResult
+        ? `${baseSubline} Private balance changes the result.`
+        : baseSubline,
       privateBalanceAtomic: P,
       quoteMinOutAtomic: Q,
       combinedAtomic: C,
       targetAtomic: T,
       requiredFromLotAtomic: 0n,
       deltaAtomic: D,
-      diffDisplay: diff,
-      privateBalanceChangesResult: false,
+      diffDisplay: combinedDiffDisplay,
+      combinedDiffDisplay,
+      privateSurplusAtomic: spareFromPrivate,
+      privateSurplusDisplay,
+      privateBalanceChangesResult,
       zeroPrivateBalance: false,
       publicOnlyShortfallAtomic,
       hasLimitOrderDraft: false,
@@ -261,6 +284,9 @@ export function evaluateCover(input: CoverInput): CoverDecision {
       requiredFromLotAtomic: R,
       deltaAtomic: D,
       diffDisplay: diff,
+      combinedDiffDisplay: diff,
+      privateSurplusAtomic: null,
+      privateSurplusDisplay: null,
       privateBalanceChangesResult,
       zeroPrivateBalance,
       publicOnlyShortfallAtomic,
@@ -283,6 +309,9 @@ export function evaluateCover(input: CoverInput): CoverDecision {
     requiredFromLotAtomic: R,
     deltaAtomic: D,
     diffDisplay: diff,
+    combinedDiffDisplay: diff,
+    privateSurplusAtomic: null,
+    privateSurplusDisplay: null,
     privateBalanceChangesResult: false,
     zeroPrivateBalance,
     publicOnlyShortfallAtomic,

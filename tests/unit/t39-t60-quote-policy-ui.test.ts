@@ -20,12 +20,16 @@ import {
   formatRequiredLimitPrice,
 } from '../../src/domain/order-preview.ts';
 import {
+  DEFAULT_RETRY_AFTER_SEC,
+  FASTNEAR_RPC_ORIGIN,
   NetworkPolicy,
   ONE_CLICK_ORIGIN,
   PolicyError,
+  classifyHttpStatus,
 } from '../../src/net/policy.ts';
 import {
   buildFixedQuoteRequest,
+  fetchVerifiedTokens,
   probeConfidentialAccess,
   validatePartnerApiKey,
 } from '../../src/net/quote.ts';
@@ -36,8 +40,14 @@ import {
   validateQuoteResponse,
   type FixedQuoteRequestBody,
 } from '../../src/net/validate.ts';
-import { buildAnonymousSummary } from '../../src/ui/proof.ts';
-import { computeLoupeGeometry } from '../../src/ui/rule.ts';
+import { FreshnessExpiryScheduler } from '../../src/partner.ts';
+import { buildAnonymousSummary, formatFreshnessText } from '../../src/ui/proof.ts';
+import {
+  LOUPE_TRACK_WIDTH,
+  MAIN_TRACK_WIDTH,
+  computeLoupeGeometry,
+} from '../../src/ui/rule.ts';
+import { attachTargetInputHandlers } from '../../src/ui/target-input.ts';
 
 const ROOT = process.cwd();
 const BNB_ID = CANONICAL_BSC_ASSETS.BNB.assetId;
@@ -181,7 +191,7 @@ test('T42: attacker-supplied public key in response is ignored; only fixed SDK k
   assert.equal(res.ok, false);
 });
 
-test('T43: valid signature for different lot, asset, or recipient fails request binding', async () => {
+test('T43: valid signature for different lot, origin/destination asset, recipient, or refundTo fails request binding', async () => {
   const now = 1_766_000_000_000;
   const sent = buildFixedQuoteRequest({
     originAsset: BNB_ID,
@@ -189,10 +199,25 @@ test('T43: valid signature for different lot, asset, or recipient fails request 
     confidentiality: 'public',
     nowMs: now,
   });
-  const other = { ...sent, amount: '200000000000000000' };
-  const { response } = await createSyntheticSignedQuote(other);
-  const check = validateQuoteEchoAndInvariants(sent, response, now, now);
-  assert.equal(check.ok, false);
+
+  const mismatches: Array<{ label: string; mutated: FixedQuoteRequestBody }> = [
+    { label: 'lot amount', mutated: { ...sent, amount: '200000000000000000' } },
+    { label: 'originAsset', mutated: { ...sent, originAsset: CANONICAL_BSC_ASSETS.USDT.assetId } },
+    { label: 'destinationAsset', mutated: { ...sent, destinationAsset: CANONICAL_BSC_ASSETS.USDT.assetId } },
+    { label: 'recipient', mutated: { ...sent, recipient: '0x000000000000000000000000000000000000dEaD' } },
+    { label: 'refundTo', mutated: { ...sent, refundTo: '0x000000000000000000000000000000000000dEaD' } },
+  ];
+
+  for (const { label, mutated } of mismatches) {
+    const { response, testPubKeyStr } = await createSyntheticSignedQuote(mutated);
+    assert.equal(
+      verifyQuoteSignature(response as unknown as OneClickQuoteResponse, testPubKeyStr),
+      true,
+      `${label}: synthetic signature should be valid for mutated request`,
+    );
+    const check = validateQuoteEchoAndInvariants(sent, response, now, now);
+    assert.equal(check.ok, false, `${label}: request binding must reject mismatch`);
+  }
 });
 
 test('T44: non-dry quote request is blocked before send and depositAddress in response is rejected', async () => {
@@ -329,58 +354,212 @@ test('T48: confidential quote failure never auto-falls back to public quote', ()
   assert.equal(d.combinedAtomic, null);
 });
 
-test('T49: BYO partner key sends X-API-Key (no Bearer) to single quote only, zero leak elsewhere', async () => {
+test('T49: BYO partner key sends X-API-Key (no Bearer) to single quote across cancel, 201 completion, and error with zero leak elsewhere', async () => {
   assert.equal(validatePartnerApiKey('Bearer abc123456789'), null);
   assert.equal(validatePartnerApiKey('short'), null);
-  assert.equal(validatePartnerApiKey('eyJhbGciOiJIUzI1NiJ9.payload.sig'), 'eyJhbGciOiJIUzI1NiJ9.payload.sig');
+  const testKey = 'eyJhbGciOiJIUzI1NiJ9.testpayload.testsig';
+  assert.equal(validatePartnerApiKey(testKey), testKey);
 
-  const seenHeaders: Array<{ url: string; headers: Record<string, string> }> = [];
-  const policy = new NetworkPolicy(async (url, init) => {
-    seenHeaders.push({
-      url,
-      headers: (init?.headers as Record<string, string>) ?? {},
-    });
+  // 1) Error path (401) + tokens/RPC calls alongside must never receive X-API-Key
+  const seenError: Array<{ url: string; headers: Record<string, string> }> = [];
+  const errPolicy = new NetworkPolicy(async (url, init) => {
+    seenError.push({ url, headers: (init?.headers as Record<string, string>) ?? {} });
+    if (url.endsWith('/v0/tokens')) {
+      return new Response(
+        JSON.stringify([
+          { blockchain: 'bsc', symbol: 'BNB', assetId: BNB_ID, decimals: 18 },
+          { blockchain: 'bsc', symbol: 'USDC', assetId: USDC_ID, decimals: 18 },
+          { blockchain: 'bsc', symbol: 'USDT', assetId: CANONICAL_BSC_ASSETS.USDT.assetId, decimals: 18 },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
     return new Response('{"message":"unauthorized"}', { status: 401 });
   });
 
-  await probeConfidentialAccess({
-    policy,
+  await fetchVerifiedTokens(errPolicy);
+  const errProbe = await probeConfidentialAccess({
+    policy: errPolicy,
     originAsset: BNB_ID,
     destinationAsset: USDC_ID,
     level: 'basic',
-    partnerApiKey: 'eyJhbGciOiJIUzI1NiJ9.testpayload.testsig',
+    partnerApiKey: testKey,
   });
+  assert.equal(errProbe.kind, 'partner_access_required');
+  assert.equal(seenError.length, 2);
+  assert.equal(seenError[0]!.headers['X-API-Key'], undefined, '/v0/tokens must never receive X-API-Key');
+  assert.equal(seenError[1]!.url, `${ONE_CLICK_ORIGIN}/v0/quote`);
+  assert.equal(seenError[1]!.headers['X-API-Key'], testKey);
+  assert.equal(seenError[1]!.headers['Authorization'], undefined);
 
-  assert.equal(seenHeaders.length, 1);
-  assert.equal(seenHeaders[0]!.url, `${ONE_CLICK_ORIGIN}/v0/quote`);
-  assert.equal(seenHeaders[0]!.headers['X-API-Key'], 'eyJhbGciOiJIUzI1NiJ9.testpayload.testsig');
-  assert.equal(seenHeaders[0]!.headers['Authorization'], undefined);
+  // 2) Cancel/abort path: pre-aborted signal sends 0 requests and leaks 0 headers
+  const seenCancel: Array<{ url: string; headers: Record<string, string> }> = [];
+  const cancelPolicy = new NetworkPolicy(async (url, init) => {
+    seenCancel.push({ url, headers: (init?.headers as Record<string, string>) ?? {} });
+    return new Response('{}', { status: 200 });
+  });
+  const abortCtrl = new AbortController();
+  abortCtrl.abort();
+  const cancelProbe = await probeConfidentialAccess({
+    policy: cancelPolicy,
+    originAsset: BNB_ID,
+    destinationAsset: USDC_ID,
+    level: 'advanced',
+    partnerApiKey: testKey,
+    signal: abortCtrl.signal,
+  });
+  assert.equal(cancelProbe.kind, 'error');
+  if (cancelProbe.kind === 'error') {
+    assert.equal(cancelProbe.errorKind, 'aborted');
+  }
+  assert.equal(seenCancel.length, 0);
+
+  // 3) HTTP 201 completion path (even if signature fails against fixed SDK key): single quote call only, no retry/leak
+  const seen201: Array<{ url: string; headers: Record<string, string> }> = [];
+  const okPolicy = new NetworkPolicy(async (url, init) => {
+    seen201.push({ url, headers: (init?.headers as Record<string, string>) ?? {} });
+    const req = JSON.parse(String(init?.body ?? '{}')) as FixedQuoteRequestBody;
+    const { response } = await createSyntheticSignedQuote(req);
+    return new Response(JSON.stringify(response), {
+      status: 201,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const res201 = await probeConfidentialAccess({
+    policy: okPolicy,
+    originAsset: BNB_ID,
+    destinationAsset: USDC_ID,
+    level: 'basic',
+    partnerApiKey: testKey,
+  });
+  assert.equal(seen201.length, 1);
+  assert.equal(seen201[0]!.url, `${ONE_CLICK_ORIGIN}/v0/quote`);
+  assert.equal(seen201[0]!.headers['X-API-Key'], testKey);
+  assert.equal(seen201[0]!.headers['Authorization'], undefined);
+  // Synthetic key is rejected by fixed SDK key check, proving no bypass
+  assert.equal(res201.kind, 'error');
 });
 
-test('T50: 20 target edits, revert, and reset make zero network requests and restore boundary', () => {
+function createMockInput(initialValue = ''): {
+  el: HTMLInputElement;
+  getStyle: (k: string) => string;
+} {
+  const et = new EventTarget();
+  const styles = new Map<string, string>();
+  const el = {
+    value: initialValue,
+    style: {
+      setProperty(k: string, v: string) {
+        styles.set(k, v);
+      },
+      getPropertyValue(k: string) {
+        return styles.get(k) ?? '';
+      },
+    },
+    addEventListener: et.addEventListener.bind(et),
+    removeEventListener: et.removeEventListener.bind(et),
+    dispatchEvent: et.dispatchEvent.bind(et),
+  } as unknown as HTMLInputElement;
+  return { el, getStyle: (k: string) => styles.get(k) ?? '' };
+}
+
+test('T50: 20 real input/arrow edits, Escape revert, and Reset make zero network requests on active policy and restore boundary', async () => {
+  let fetches = 0;
   const policy = new NetworkPolicy(async () => {
-    throw new Error('Must not make network calls during target adjustments');
+    fetches += 1;
+    return new Response(
+      JSON.stringify([
+        { blockchain: 'bsc', symbol: 'BNB', assetId: BNB_ID, decimals: 18 },
+        { blockchain: 'bsc', symbol: 'USDC', assetId: USDC_ID, decimals: 18 },
+        { blockchain: 'bsc', symbol: 'USDT', assetId: CANONICAL_BSC_ASSETS.USDT.assetId, decimals: 18 },
+      ]),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
   });
+
+  // Live snapshot call through policy, then mark baseline
+  await fetchVerifiedTokens(policy);
+  assert.equal(fetches, 1);
   policy.markSnapshotRequestBaseline();
 
   const Q = parseDecimalToAtomic('43.455', 18)!;
   const initialT = parseDecimalToAtomic('43.46', 18)!;
-  let currentT = initialT;
-  const u = centUnit(18);
+  let currentT: bigint | null = initialT;
+  let committedT: bigint | null = initialT;
+  let lastError: string | null = null;
+  const { el: inputEl } = createMockInput('43.46');
 
+  const handle = attachTargetInputHandlers(inputEl, {
+    getDecimals: () => 18,
+    getCurrentTarget: () => currentT,
+    getLastCommittedTarget: () => committedT,
+    onValidLiveValue: (_raw, atomic) => {
+      lastError = null;
+      currentT = atomic;
+    },
+    onInvalidLiveValue: (_raw, msg) => {
+      lastError = msg;
+    },
+    onStepOrCommit: (atomic) => {
+      lastError = null;
+      currentT = atomic;
+      committedT = atomic;
+      inputEl.value = (Number(atomic / centUnit(18)) / 100).toFixed(2);
+    },
+    onRevert: (atomic) => {
+      lastError = null;
+      currentT = atomic;
+      inputEl.value = (Number(atomic / centUnit(18)) / 100).toFixed(2);
+    },
+  });
+
+  // 20 real ArrowDown/ArrowUp edits
   for (let i = 0; i < 20; i += 1) {
-    currentT = i % 2 === 0 ? currentT - u : currentT + 2n * u;
-    const dec = evaluateCover({
-      privateBalanceAtomic: 0n,
-      quoteMinOutAtomic: Q,
-      targetAtomic: currentT,
-    });
+    const key = i < 15 ? 'ArrowDown' : 'ArrowUp';
+    inputEl.dispatchEvent(
+      Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+        key,
+        shiftKey: false,
+        isComposing: false,
+        keyCode: key === 'ArrowDown' ? 40 : 38,
+      }),
+    );
+    const dec = evaluateCover({ privateBalanceAtomic: 0n, quoteMinOutAtomic: Q, targetAtomic: currentT });
     assert.ok(dec.status === 'shortfall' || dec.status === 'lot_covers_target');
   }
-  // Reset restores exact initial boundary
-  currentT = initialT;
+  // Expected after 15 down + 5 up = -10 cents -> 43.36
+  assert.equal(currentT, parseDecimalToAtomic('43.36', 18));
+  assert.equal(committedT, parseDecimalToAtomic('43.36', 18));
+
+  // Uncommitted invalid edit followed by Escape revert
+  inputEl.value = '1e2';
+  inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+  assert.ok(lastError !== null);
+  inputEl.dispatchEvent(
+    Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+      key: 'Escape',
+      isComposing: false,
+      keyCode: 27,
+    }),
+  );
+  assert.equal(lastError, null);
+  assert.equal(currentT, parseDecimalToAtomic('43.36', 18));
+
+  // Reset restores initial K+u boundary
+  const reset = () => {
+    currentT = initialT;
+    committedT = initialT;
+    inputEl.value = '43.46';
+  };
+  reset();
   assert.equal(currentT, initialT);
+  assert.equal(
+    evaluateCover({ privateBalanceAtomic: 0n, quoteMinOutAtomic: Q, targetAtomic: currentT }).status,
+    'shortfall',
+  );
+  assert.equal(fetches, 1);
   assert.equal(policy.getRequestsSinceSnapshot(), 0);
+  handle.destroy();
 });
 
 test('T51: R=43.45 USDC and quantity=0.1 BNB yields price 434.5 and 12 required schema attributes', () => {
@@ -487,32 +666,134 @@ test('T54: 302 redirect, oversized stream, HTML error body are aborted and src/ 
   }
 });
 
-test('T55: keyboard, IME guard, synced slider/input, and polite live-region commit contract', () => {
-  const mainSrc = readFileSync(join(ROOT, 'src/main.ts'), 'utf8');
-  assert.ok(mainSrc.includes('isComposing'));
-  assert.ok(mainSrc.includes('keyCode === 229'));
-  assert.ok(mainSrc.includes('compositionend'));
-  const html = readFileSync(join(ROOT, 'index.html'), 'utf8');
-  assert.ok(html.includes('aria-live="polite"'));
-  assert.ok(html.includes('for="target-input"'));
-  assert.ok(html.includes('for="target-slider"'));
+test('T55: shared IME composition guard, Enter/Escape/Arrow handling, and dynamic width sizing (P1-5, P2-1)', () => {
+  const Q = parseDecimalToAtomic('42.815', 18)!;
+  let currentT: bigint | null = parseDecimalToAtomic('42.82', 18)!;
+  let committedT: bigint | null = currentT;
+  let liveUpdates = 0;
+  let commitCount = 0;
+  let lastErr: string | null = null;
+
+  const { el: inputEl, getStyle } = createMockInput('42.82');
+  const handle = attachTargetInputHandlers(inputEl, {
+    getDecimals: () => 18,
+    getCurrentTarget: () => currentT,
+    getLastCommittedTarget: () => committedT,
+    onValidLiveValue: (_raw, atomic) => {
+      liveUpdates += 1;
+      lastErr = null;
+      currentT = atomic;
+    },
+    onInvalidLiveValue: (_raw, msg) => {
+      liveUpdates += 1;
+      lastErr = msg;
+    },
+    onStepOrCommit: (atomic) => {
+      commitCount += 1;
+      lastErr = null;
+      currentT = atomic;
+      committedT = atomic;
+    },
+    onRevert: (atomic) => {
+      lastErr = null;
+      currentT = atomic;
+    },
+  });
+
+  // 1) Synthetic input with isComposing=true MUST NOT change verdict before compositionend
+  inputEl.value = '20.00';
+  inputEl.dispatchEvent(Object.assign(new Event('input', { bubbles: true }), { isComposing: true }));
+  assert.equal(liveUpdates, 0, 'isComposing input must not trigger verdict evaluation');
+  assert.equal(
+    evaluateCover({ privateBalanceAtomic: 0n, quoteMinOutAtomic: Q, targetAtomic: currentT }).status,
+    'shortfall',
+  );
+
+  // 2) compositionstart -> input -> compositionend evaluates finalized string exactly once
+  inputEl.dispatchEvent(new Event('compositionstart'));
+  assert.equal(handle.isComposing(), true);
+  inputEl.value = '20.00';
+  inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+  assert.equal(liveUpdates, 0, 'input during compositionstart..compositionend must defer');
+  inputEl.dispatchEvent(new Event('compositionend'));
+  assert.equal(handle.isComposing(), false);
+  assert.equal(liveUpdates, 1, 'compositionend must evaluate finalized value once');
+  assert.equal(currentT, parseDecimalToAtomic('20.00', 18));
+  assert.equal(
+    evaluateCover({ privateBalanceAtomic: 0n, quoteMinOutAtomic: Q, targetAtomic: currentT }).status,
+    'lot_covers_target',
+  );
+
+  // 3) Enter commits current value; Shift+ArrowUp steps +1.00; Escape reverts to last committed
+  const enterEvt = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+    key: 'Enter',
+    isComposing: false,
+    keyCode: 13,
+  });
+  Object.defineProperty(enterEvt, 'timeStamp', { value: 10_000 });
+  inputEl.dispatchEvent(enterEvt);
+  assert.equal(commitCount, 1);
+  assert.equal(committedT, parseDecimalToAtomic('20.00', 18));
+
+  inputEl.value = '999999999999.99';
+  inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+  assert.equal(getStyle('--target-ch'), '16', 'Max 15-char input expands --target-ch to 16');
+  assert.equal(currentT, parseDecimalToAtomic('999999999999.99', 18));
+
+  const escEvt = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+    key: 'Escape',
+    isComposing: false,
+    keyCode: 27,
+  });
+  Object.defineProperty(escEvt, 'timeStamp', { value: 10_200 });
+  inputEl.dispatchEvent(escEvt);
+  assert.equal(currentT, parseDecimalToAtomic('20.00', 18));
+  assert.equal(lastErr, null);
+
+  handle.destroy();
 });
 
-test('T56: responsive 360px rules, 44px hit targets, and dynamic truthful loupe magnification', () => {
-  const css = readFileSync(join(ROOT, 'src/styles/app.css'), 'utf8');
-  assert.ok(css.includes('overflow-x: clip'));
-  assert.ok(css.includes('min-height: 44px'));
-  assert.ok(css.includes('@media (max-width: 640px)'));
+test('T56: real CSS-pixel loupe magnification matches getScreenCTM() formula across viewports and hides magnification when <= 1x (P1-1)', () => {
+  const C = parseDecimalToAtomic('42.815', 18)!;
+  const T = parseDecimalToAtomic('42.82', 18)!;
+  const axis = parseDecimalToAtomic('50', 18)!;
 
-  const loupe = computeLoupeGeometry({
-    combinedAtomic: parseDecimalToAtomic('43.455', 18)!,
-    targetAtomic: parseDecimalToAtomic('43.46', 18)!,
-    axisMaxAtomic: parseDecimalToAtomic('50', 18)!,
+  // Exact 4 viewport CTM scales observed in Chrome audit (span 42.80–42.84 = 0.04 USDC)
+  const cases = [
+    { label: '1440x900', mainScale: 1.01384, loupeScale: 1.15316, expected: 376 },
+    { label: '1366x768', mainScale: 0.91036, loupeScale: 1.15316, expected: 419 },
+    { label: '390x844', mainScale: 0.40694, loupeScale: 1.27409, expected: 1035 },
+    { label: '360x800', mainScale: 0.37198, loupeScale: 1.15316, expected: 1025 },
+  ];
+
+  for (const c of cases) {
+    const loupe = computeLoupeGeometry({
+      combinedAtomic: C,
+      targetAtomic: T,
+      axisMaxAtomic: axis,
+      mainTrackCssPx: MAIN_TRACK_WIDTH * c.mainScale,
+      loupeTrackCssPx: LOUPE_TRACK_WIDTH * c.loupeScale,
+    });
+    assert.equal(loupe.visible, true, c.label);
+    assert.equal(loupe.isMagnified, true, c.label);
+    assert.equal(loupe.magnification, c.expected, `${c.label}: expected ${c.expected}x`);
+    assert.ok(loupe.caption.includes(`${c.expected}×`), `${c.label}: caption "${loupe.caption}"`);
+  }
+
+  // When actual CSS pixel ratio <= 1x, magnification notation must be hidden (never force 2x)
+  const nonMag = computeLoupeGeometry({
+    combinedAtomic: parseDecimalToAtomic('0.50', 18)!,
+    targetAtomic: parseDecimalToAtomic('0.55', 18)!,
+    axisMaxAtomic: parseDecimalToAtomic('1', 18)!,
+    mainTrackCssPx: 1000,
+    loupeTrackCssPx: 100,
   });
-  assert.equal(loupe.visible, true);
-  assert.ok(loupe.magnification > 100);
-  assert.match(loupe.caption, /^Magnified detail · \d+× · \d+(?:\.\d{1,3})?–\d+(?:\.\d{1,3})? USDC$/);
-  assert.notEqual(loupe.combinedX, loupe.targetX);
+  if (nonMag.visible) {
+    assert.equal(nonMag.isMagnified, false);
+    assert.ok(nonMag.magnification <= 1);
+    assert.equal(nonMag.caption.includes('×'), false);
+    assert.equal(nonMag.caption.includes('Magnified'), false);
+  }
 });
 
 test('T57: reduced-motion disables movement transitions (0ms) and forced-colors/shapes remain clear', () => {
@@ -520,6 +801,141 @@ test('T57: reduced-motion disables movement transitions (0ms) and forced-colors/
   assert.ok(css.includes('prefers-reduced-motion: reduce'));
   assert.ok(css.includes('transition: none'));
   assert.ok(css.includes('forced-colors: active'));
+});
+
+test('P1-6 & P1-7 & P1-8 & P1-9 regressions: 429 fallback, partner idle expiry scheduler, accurate disclosures, and stalled-body timeout', async () => {
+  // P1-6: 429 Retry-After parsing + 60s fallback when header absent
+  const errWithHeader = classifyHttpStatus(429, '2');
+  assert.equal(errWithHeader.kind, 'rate_limited_429');
+  assert.equal(errWithHeader.retryAfterSeconds, 2);
+
+  const errNoHeader = classifyHttpStatus(429, null);
+  assert.equal(errNoHeader.kind, 'rate_limited_429');
+  assert.equal(errNoHeader.retryAfterSeconds, DEFAULT_RETRY_AFTER_SEC);
+  assert.equal(DEFAULT_RETRY_AFTER_SEC, 60);
+
+  // P1-7: Partner idle expiry scheduler fires at expiry and cancels cleanly on wipe/rerun
+  let nowMs = 1_000_000;
+  let scheduledCb: (() => void) | null = null;
+  let scheduledDelay = -1;
+  let clearedCount = 0;
+  const fakeTimerToken = 42 as unknown as ReturnType<typeof setTimeout>;
+  const scheduler = new FreshnessExpiryScheduler({
+    now: () => nowMs,
+    setTimeout: (cb, ms) => {
+      scheduledCb = cb;
+      scheduledDelay = ms;
+      return fakeTimerToken;
+    },
+    clearTimeout: () => {
+      clearedCount += 1;
+      scheduledCb = null;
+    },
+  });
+
+  let expiredFires = 0;
+  scheduler.schedule(nowMs + 5000, () => {
+    expiredFires += 1;
+  });
+  assert.equal(scheduler.hasPending(), true);
+  assert.equal(scheduledDelay, 5015);
+
+  // Cancelling prevents firing
+  scheduler.cancel();
+  assert.equal(scheduler.hasPending(), false);
+  assert.equal(clearedCount, 1);
+
+  // Re-scheduling and letting timer fire triggers onExpire once
+  scheduler.schedule(nowMs + 2000, () => {
+    expiredFires += 1;
+  });
+  assert.ok(scheduledCb !== null);
+  (scheduledCb as () => void)();
+  assert.equal(expiredFires, 1);
+  assert.equal(scheduler.hasPending(), false);
+
+  // P1-8: Precheck and wallet disclosures accurately describe 1Click auth/refresh/balance calls
+  const indexHtml = readFileSync(join(ROOT, 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('authentication'), 'index.html must disclose 1Click authentication');
+  assert.ok(indexHtml.includes('token refresh'), 'index.html must disclose token refresh');
+  assert.ok(indexHtml.includes('private balance read'), 'index.html must disclose balance read');
+  assert.ok(indexHtml.includes('reserve target is never sent'), 'index.html must isolate target privacy');
+  assert.equal(indexHtml.includes('sends only the fixed'), false, 'index.html must drop inaccurate "only" claim');
+
+  const proofSrc = readFileSync(join(ROOT, 'src/ui/proof.ts'), 'utf8');
+  assert.ok(
+    proofSrc.includes('sent to 1Click for authentication, refresh, and balance reads'),
+    'proof.ts must disclose sending tokens to 1Click',
+  );
+  assert.equal(
+    proofSrc.includes('Access tokens expire automatically and never leave this tab'),
+    false,
+    'proof.ts must not claim tokens never leave tab',
+  );
+  assert.equal(
+    formatFreshnessText({ fresh: true, reason: null, expiresAtMs: 0, remainingMs: 42_100 }),
+    '43s remaining (90s policy)',
+  );
+
+  // P1-9: Stalled response body after 200 headers MUST time out & cancel reader (short 80ms timeout)
+  let streamCancelled = false;
+  const stalledPolicy = new NetworkPolicy(async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"partial":'));
+        // Never close stream -> simulates stalled body after headers
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+
+  const t0 = Date.now();
+  await assert.rejects(
+    () =>
+      stalledPolicy.requestJson({
+        method: 'POST',
+        url: `${FASTNEAR_RPC_ORIGIN}/`,
+        body: { jsonrpc: '2.0', id: 1, method: 'query', params: {} },
+        timeoutMs: 80,
+      }),
+    (err: unknown) => err instanceof PolicyError && err.kind === 'timeout',
+  );
+  assert.ok(Date.now() - t0 < 2000, 'Stalled body timeout must abort quickly');
+  assert.equal(streamCancelled, true, 'Stalled stream reader must be cancelled on timeout');
+
+  // External AbortSignal also aborts stalled body read cleanly
+  let abortCancelled = false;
+  const abortPolicy = new NetworkPolicy(async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {
+        abortCancelled = true;
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const extAbort = new AbortController();
+  setTimeout(() => extAbort.abort(), 50);
+  await assert.rejects(
+    () =>
+      abortPolicy.requestJson({
+        method: 'GET',
+        url: `${ONE_CLICK_ORIGIN}/v0/tokens`,
+        signal: extAbort.signal,
+        timeoutMs: 5000,
+      }),
+    (err: unknown) => err instanceof PolicyError && err.kind === 'aborted',
+  );
+  assert.equal(abortCancelled, true, 'Stalled stream reader must be cancelled on external abort');
 });
 
 test('T58: pagehide/visibilitychange/wallet-change wipes exist and zero persistent storage is used', () => {

@@ -15,10 +15,10 @@ Check whether a private USDC balance plus one fixed `0.1 BNB` lot covers a treas
 | Check | Command | Scope |
 |---|---|---|
 | Type check | `npm run typecheck` | Strict TypeScript (`ES2022`, `strict`, `noUncheckedIndexedAccess`) |
-| Offline unit tests | `npm test` | `T01–T60` (bigint parsing, coverage math, nonce/DIP-4, session refresh/wipe, signature/echo parity, allowlist, CSP, privacy) |
+| Offline unit tests | `npm test` | `T01–T60` + regression checks (`--test-timeout=15000`: bigint math, surplus consistency, stalled-body timeout, nonce/DIP-4, session refresh/wipe, signature/echo parity, IME/keyboard handlers, loupe CSS-pixel magnification, partner expiry timer, allowlist, CSP, privacy) |
 | Production build & bundle guard | `npm run build` | Vite MPA (`/` + `/partner/`), `0` `node:*`/Buffer/process, `0` source maps |
-| Live provider smoke | `npm run smoke:live` | `L02–L06` live against 1Click & FastNEAR (`L08 SKIP` without partner key) |
-| Browser E2E | `npm run test:e2e` | Headless Chrome CDP (`L01`, `L05`, `L07`, `1440×900`, `1366×768`, `390×844`, `360×800`, `0px` overflow, `0` console/page/CSP errors) |
+| Node live provider smoke | `npm run smoke:live` | Node runtime `L02–L06` live against 1Click & FastNEAR for both BSC USDC and USDT pairs (`L08 SKIP` without partner key) |
+| Local Chrome CDP E2E | `npm run test:e2e` | Local `dist/` static server (`127.0.0.1`) + Headless Chrome CDP: live single-pair (`0.1 BNB -> USDC`) browser flow, `L07` 0-request edits/reset/sign-out, offline 429 cooldown, partner idle expiry, drag/IME/motion/receipt/mobile regressions across `1440×900`, `1366×768`, `390×844`, `360×800`. Deployed origin (`L01`) and WebKit are verified separately after deployment. |
 
 ## Architecture
 

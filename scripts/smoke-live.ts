@@ -119,7 +119,7 @@ async function main(): Promise<void> {
     detail: `SDK verifyQuoteSignature: ${l05TrueCount} true originals, ${l05FalseCount} false (+1 minAmountOut), 0 tamper sends`,
   });
 
-  // L06: Keyless basic & advanced probes (1 each)
+  // L06: Keyless basic & advanced probes (1 each) — never mark error or unexpected status as PASS
   const basicProbe = await probeConfidentialAccess({
     policy,
     originAsset: catalog.bnb.assetId,
@@ -132,11 +132,30 @@ async function main(): Promise<void> {
     destinationAsset: catalog.usdc.assetId,
     level: 'advanced',
   });
+
+  if (basicProbe.kind === 'error' || advProbe.kind === 'error') {
+    const detail = `basic=${basicProbe.kind}(${basicProbe.httpStatus ?? 'err'}); advanced=${advProbe.kind}(${advProbe.httpStatus ?? 'err'})`;
+    results.push({ id: 'L06', status: 'FAIL', detail });
+    for (const r of results) {
+      console.log(`${r.id} [${r.status}] ${r.detail}`);
+    }
+    throw new Error(`L06 probe failed with error: ${detail}`);
+  }
+
+  const l06Both401 =
+    basicProbe.kind === 'partner_access_required' &&
+    advProbe.kind === 'partner_access_required';
   results.push({
     id: 'L06',
-    status: 'PASS',
-    detail: `basic=${basicProbe.httpStatus ?? basicProbe.kind}; advanced=${advProbe.httpStatus ?? advProbe.kind}`,
+    status: l06Both401 ? 'PASS' : 'CHANGED',
+    detail: `basic=${basicProbe.kind} (HTTP ${basicProbe.httpStatus}); advanced=${advProbe.kind} (HTTP ${advProbe.httpStatus})`,
   });
+  if (!l06Both401) {
+    for (const r of results) {
+      console.log(`${r.id} [${r.status}] ${r.detail}`);
+    }
+    throw new Error('L06 keyless confidential access changed from HTTP 401; review disclosure copy.');
+  }
 
   // L08: Partner BYO key intentionally skipped unless owner supplies a key
   results.push({

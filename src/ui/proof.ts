@@ -44,16 +44,46 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-function appendRow(dl: HTMLDListElement, term: string, value: string, mono = false): void {
+function appendRow(
+  dl: HTMLDListElement,
+  term: string,
+  value: string,
+  mono = false,
+  dataAttr?: [string, string],
+): HTMLElement {
   const dt = el('dt', undefined, term);
   const dd = el('dd', mono ? 'mono-value' : undefined, value);
+  if (dataAttr) {
+    dd.setAttribute(dataAttr[0], dataAttr[1]);
+  }
   dl.appendChild(dt);
   dl.appendChild(dd);
+  return dd;
 }
 
 function truncateHash(hash: string): string {
   if (hash.length <= 20) return hash;
   return `${hash.slice(0, 12)}…${hash.slice(-6)}`;
+}
+
+export function formatFreshnessText(freshness: FreshnessStatus): string {
+  const secs = Math.ceil(freshness.remainingMs / 1000);
+  return freshness.fresh
+    ? `${secs}s remaining (90s policy)`
+    : `Expired (${freshness.reason ?? 'stale'})`;
+}
+
+// Surgical 1-second freshness updater: updates ONLY the remaining-seconds text node,
+// preserving <details> open state and keyboard focus inside the proof panel (P1-3).
+export function updateProofFreshnessText(
+  container: HTMLElement,
+  freshness: FreshnessStatus | null,
+): boolean {
+  if (!freshness) return false;
+  const node = container.querySelector<HTMLElement>('[data-freshness-value="true"]');
+  if (!node) return false;
+  node.textContent = formatFreshnessText(freshness);
+  return true;
 }
 
 // T60: Anonymous summary contains ONLY the 3 high-level states & verification booleans.
@@ -91,9 +121,24 @@ export function renderProofPanel(
   vm: ProofViewModel,
   actions: ProofPanelActions,
 ): void {
+  // Capture open disclosures and focused element inside proofPanel before re-rendering
+  const openDisclosures = new Set<string>();
+  for (const det of container.querySelectorAll<HTMLDetailsElement>('details[data-disclosure]')) {
+    const key = det.getAttribute('data-disclosure');
+    if (key && det.open) {
+      openDisclosures.add(key);
+    }
+  }
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  const activeFocusKey =
+    activeEl instanceof HTMLElement && container.contains(activeEl)
+      ? activeEl.getAttribute('data-focus-key')
+      : null;
+
   const frag = document.createDocumentFragment();
   const decimals = vm.catalog?.usdc.decimals ?? CANONICAL_DECIMALS;
   const grid = el('div', 'proof-grid');
+  grid.setAttribute('data-receipt-grid', 'true');
 
   // 1. Account & Private Balance (strictly first per spec §4 line 120)
   const secAccount = el('section', 'proof-section');
@@ -132,14 +177,31 @@ export function renderProofPanel(
   }
 
   if (vm.decision.combinedAtomic !== null && vm.decision.targetAtomic !== null) {
-    appendRow(
-      dlAccount,
-      'Exact difference',
-      vm.decision.deltaAtomic !== null
-        ? `${formatAtomicExact(vm.decision.deltaAtomic, decimals, { trimTrailingZeros: true })} USDC`
-        : '—',
-      true,
-    );
+    if (vm.decision.status === 'already_covered' && vm.decision.privateSurplusAtomic !== null) {
+      appendRow(
+        dlAccount,
+        'Private surplus (P − T)',
+        `${formatAtomicExact(vm.decision.privateSurplusAtomic, decimals, { trimTrailingZeros: true })} USDC`,
+        true,
+      );
+      appendRow(
+        dlAccount,
+        'Combined surplus (C − T)',
+        vm.decision.deltaAtomic !== null
+          ? `${formatAtomicExact(vm.decision.deltaAtomic, decimals, { trimTrailingZeros: true })} USDC`
+          : '—',
+        true,
+      );
+    } else {
+      appendRow(
+        dlAccount,
+        'Exact difference',
+        vm.decision.deltaAtomic !== null
+          ? `${formatAtomicExact(vm.decision.deltaAtomic, decimals, { trimTrailingZeros: true })} USDC`
+          : '—',
+        true,
+      );
+    }
   }
 
   appendRow(
@@ -149,11 +211,12 @@ export function renderProofPanel(
   );
 
   if (vm.freshness) {
-    const secs = Math.ceil(vm.freshness.remainingMs / 1000);
     appendRow(
       dlAccount,
       'Freshness window',
-      vm.freshness.fresh ? `${secs}s remaining (90s policy)` : `Expired (${vm.freshness.reason ?? 'stale'})`,
+      formatFreshnessText(vm.freshness),
+      false,
+      ['data-freshness-value', 'true'],
     );
   }
 
@@ -210,7 +273,10 @@ export function renderProofPanel(
   }
 
   if (vm.advancedProbe) {
-    appendRow(dlQuote, 'Advanced access', vm.advancedProbe.summary);
+    appendRow(dlQuote, 'Advanced access', vm.advancedProbe.summary, false, [
+      'data-receipt-last-required',
+      'true',
+    ]);
   }
   if (vm.basicProbe) {
     appendRow(dlQuote, 'Basic access', vm.basicProbe.summary);
@@ -225,6 +291,7 @@ export function renderProofPanel(
 
   const copyBtn = el('button', 'secondary-btn', 'Copy anonymous summary');
   copyBtn.type = 'button';
+  copyBtn.setAttribute('data-focus-key', 'copy-summary');
   const copyFeedback = el('span', 'copy-feedback');
   copyFeedback.setAttribute('role', 'status');
 
@@ -241,6 +308,7 @@ export function renderProofPanel(
   if (!vm.isPartnerPage && actions.onCheckBasicAccess) {
     const basicBtn = el('button', 'secondary-btn', 'Check basic access');
     basicBtn.type = 'button';
+    basicBtn.setAttribute('data-focus-key', 'check-basic');
     basicBtn.addEventListener('click', actions.onCheckBasicAccess);
     actionRow.appendChild(basicBtn);
   }
@@ -253,6 +321,7 @@ export function renderProofPanel(
         : 'Return to public quote';
     const switchBtn = el('button', 'secondary-btn', switchLabel);
     switchBtn.type = 'button';
+    switchBtn.setAttribute('data-focus-key', 'switch-mode');
     switchBtn.addEventListener('click', () => actions.onSwitchQuoteMode?.(nextMode));
     actionRow.appendChild(switchBtn);
   }
@@ -262,7 +331,12 @@ export function renderProofPanel(
 
   // 4. Local "Required limit" expander (pure local formula, zero network/send/copy buttons)
   const limitDetails = el('details', 'disclosure-block');
+  limitDetails.setAttribute('data-disclosure', 'required-limit');
+  if (openDisclosures.has('required-limit')) {
+    limitDetails.open = true;
+  }
   const limitSummary = el('summary', 'disclosure-summary', 'Required limit (local formula only)');
+  limitSummary.setAttribute('data-focus-key', 'disclosure-required-limit');
   limitDetails.appendChild(limitSummary);
   const limitBody = el('div', 'disclosure-body');
 
@@ -305,7 +379,12 @@ export function renderProofPanel(
   // 5. Collapsed "Use my account" expander (on main page only)
   if (!vm.isPartnerPage) {
     const acctDetails = el('details', 'disclosure-block');
+    acctDetails.setAttribute('data-disclosure', 'use-account');
+    if (openDisclosures.has('use-account')) {
+      acctDetails.open = true;
+    }
     const acctSummary = el('summary', 'disclosure-summary', 'Use my account or partner key');
+    acctSummary.setAttribute('data-focus-key', 'disclosure-use-account');
     acctDetails.appendChild(acctSummary);
     const acctBody = el('div', 'disclosure-body');
 
@@ -313,7 +392,7 @@ export function renderProofPanel(
       el(
         'p',
         undefined,
-        'Optional: sign one empty read-only intent with your browser EVM wallet (ERC-191) to read your real confidential USDC balance. Access tokens expire automatically and never leave this tab.',
+        'Optional: sign one empty read-only intent with your browser EVM wallet (ERC-191) to read your real confidential USDC balance. Session tokens are kept in tab memory only, sent to 1Click for authentication, refresh, and balance reads, and expire automatically. Your reserve target never leaves this tab.',
       ),
     );
 
@@ -321,6 +400,7 @@ export function renderProofPanel(
     if (actions.onConnectWallet) {
       const walletBtn = el('button', 'secondary-btn', 'Connect EVM wallet (read-only)');
       walletBtn.type = 'button';
+      walletBtn.setAttribute('data-focus-key', 'connect-wallet');
       walletBtn.addEventListener('click', actions.onConnectWallet);
       acctActions.appendChild(walletBtn);
     }
@@ -329,6 +409,7 @@ export function renderProofPanel(
     partnerLink.href = '/partner/';
     partnerLink.target = '_blank';
     partnerLink.rel = 'noopener noreferrer';
+    partnerLink.setAttribute('data-focus-key', 'partner-link');
     acctActions.appendChild(partnerLink);
 
     acctBody.appendChild(acctActions);
@@ -337,4 +418,9 @@ export function renderProofPanel(
   }
 
   container.replaceChildren(frag);
+
+  if (activeFocusKey) {
+    const restored = container.querySelector<HTMLElement>(`[data-focus-key="${activeFocusKey}"]`);
+    restored?.focus();
+  }
 }

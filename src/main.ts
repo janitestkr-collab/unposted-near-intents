@@ -15,7 +15,12 @@ import {
   type CoverDecision,
   type FreshnessStatus,
 } from './domain/cover.ts';
-import { NetworkPolicy, PolicyError, TOTAL_FLOW_TIMEOUT_MS } from './net/policy.ts';
+import {
+  DEFAULT_RETRY_AFTER_SEC,
+  NetworkPolicy,
+  PolicyError,
+  TOTAL_FLOW_TIMEOUT_MS,
+} from './net/policy.ts';
 import {
   fetchVerifiedTokens,
   probeConfidentialAccess,
@@ -34,8 +39,13 @@ import {
   type PrivateBalanceSnapshot,
 } from './net/session.ts';
 import type { VerifiedQuote, VerifiedTokenCatalog } from './net/validate.ts';
-import { renderProofPanel } from './ui/proof.ts';
+import { renderProofPanel, updateProofFreshnessText } from './ui/proof.ts';
 import { CalibratedRulerView } from './ui/rule.ts';
+import {
+  attachTargetInputHandlers,
+  syncTargetInputWidth,
+  type TargetInputHandle,
+} from './ui/target-input.ts';
 
 declare global {
   interface Window {
@@ -115,6 +125,7 @@ export function bootstrapMainApp(): void {
   const policy = new NetworkPolicy();
   const session = new PrivateSessionManager();
 
+  const appMain = mustGet<HTMLElement>('app-main');
   const signOutBtn = mustGet<HTMLButtonElement>('sign-out-btn');
   const verdictRow = mustGet<HTMLElement>('verdict-row');
   const verdictIndicator = mustGet<HTMLElement>('verdict-indicator');
@@ -168,8 +179,11 @@ export function bootstrapMainApp(): void {
 
   let activeFlowController: AbortController | null = null;
   let lastCommittedTarget: bigint | null = null;
-  let lastCompositionEndAt: number | null = null;
   let freshnessTimer: number | null = null;
+  let retryCountdownTimer: number | null = null;
+  let retryUnblockTimer: number | null = null;
+  let lastRenderedStale = false;
+  let targetInputHandle: TargetInputHandle | null = null;
 
   const getDecimals = (): number => state.catalog?.usdc.decimals ?? CANONICAL_DECIMALS;
 
@@ -257,6 +271,15 @@ export function bootstrapMainApp(): void {
         state.isDragging = false;
         applyTargetValue(finalAtomic, { commit: true, keepAxisFixed: false });
       },
+      onDragCancel: () => {
+        state.isDragging = false;
+        if (lastCommittedTarget !== null) {
+          applyTargetValue(lastCommittedTarget, { commit: false, keepAxisFixed: false });
+          announcePolite(computeDecision());
+        } else {
+          render();
+        }
+      },
     },
   );
 
@@ -313,6 +336,7 @@ export function bootstrapMainApp(): void {
     signOutBtn.hidden = !hasSession;
 
     if (state.phase === 'idle') {
+      appMain.setAttribute('data-proof-open', 'false');
       precheckBrief.hidden = false;
       metricsLine.hidden = true;
       rulerStage.hidden = true;
@@ -355,6 +379,7 @@ export function bootstrapMainApp(): void {
 
     const decision = computeDecision();
     const isStale = decision.status === 'stale';
+    lastRenderedStale = isStale;
     const isCovered =
       decision.status === 'lot_covers_target' || decision.status === 'already_covered';
     const isShortfall = decision.status === 'shortfall';
@@ -401,10 +426,11 @@ export function bootstrapMainApp(): void {
       ? formatCompactFigure(state.quote.minAmountOutAtomic, decimals, { maxDecimals: 4 })
       : 'Unavailable';
 
-    // Target input synchronization (preserve active focus text when invalid)
-    if (document.activeElement !== targetInput || !state.inputError) {
+    // Target input synchronization (preserve active focus text when invalid or composing)
+    if (!(targetInputHandle?.isComposing() ?? false) && (document.activeElement !== targetInput || !state.inputError)) {
       targetInput.value = state.inputRaw;
     }
+    syncTargetInputWidth(targetInput);
     targetInput.setAttribute('aria-invalid', state.inputError ? 'true' : 'false');
     targetInput.disabled = isStale || state.confidentialUnavailable || state.quote === null;
 
@@ -484,6 +510,7 @@ export function bootstrapMainApp(): void {
     }
 
     // Inline Proof Panel
+    appMain.setAttribute('data-proof-open', state.proofOpen ? 'true' : 'false');
     proofPanel.hidden = !state.proofOpen;
     if (state.proofOpen) {
       renderProofPanel(
@@ -527,6 +554,51 @@ export function bootstrapMainApp(): void {
     }
   };
 
+  const clearRetryTimers = (): void => {
+    if (retryCountdownTimer !== null) {
+      window.clearInterval(retryCountdownTimer);
+      retryCountdownTimer = null;
+    }
+    if (retryUnblockTimer !== null) {
+      window.clearTimeout(retryUnblockTimer);
+      retryUnblockTimer = null;
+    }
+  };
+
+  const scheduleRetryCooldown = (retryAfterSeconds: number): void => {
+    const secs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+      ? retryAfterSeconds
+      : DEFAULT_RETRY_AFTER_SEC;
+    const blockedUntil = Date.now() + secs * 1000;
+    if (blockedUntil > state.retryBlockedUntilMs) {
+      state.retryBlockedUntilMs = blockedUntil;
+    }
+    clearRetryTimers();
+
+    const updateRetryButton = (): void => {
+      const now = Date.now();
+      const remaining = state.retryBlockedUntilMs > now
+        ? Math.ceil((state.retryBlockedUntilMs - now) / 1000)
+        : 0;
+      if (remaining <= 0) {
+        state.retryBlockedUntilMs = 0;
+        clearRetryTimers();
+        if (state.phase !== 'loading') {
+          render();
+        }
+        return;
+      }
+      if (state.phase !== 'loading' && (lastRenderedStale || state.quote === null)) {
+        primaryActionBtn.textContent = `Retry in ${remaining}s`;
+        primaryActionBtn.disabled = true;
+      }
+    };
+
+    const waitMs = Math.max(0, state.retryBlockedUntilMs - Date.now());
+    retryUnblockTimer = window.setTimeout(updateRetryButton, waitMs + 20);
+    retryCountdownTimer = window.setInterval(updateRetryButton, 250);
+  };
+
   const startFreshnessTicker = (): void => {
     if (freshnessTimer !== null) {
       window.clearInterval(freshnessTimer);
@@ -534,8 +606,19 @@ export function bootstrapMainApp(): void {
     freshnessTimer = window.setInterval(() => {
       if (state.phase === 'ready' && state.quote && state.balance) {
         const next = computeFreshnessNow();
-        if (next && (!next.fresh || state.proofOpen)) {
-          render();
+        if (!next) return;
+        state.freshness = next;
+        if (!next.fresh) {
+          if (!lastRenderedStale) {
+            render();
+          }
+          if (freshnessTimer !== null) {
+            window.clearInterval(freshnessTimer);
+            freshnessTimer = null;
+          }
+        } else if (state.proofOpen) {
+          // Surgical update: only mutate remaining-seconds text node; preserve <details> & focus (P1-3)
+          updateProofFreshnessText(proofPanel, next);
         }
       }
     }, 1000);
@@ -552,6 +635,9 @@ export function bootstrapMainApp(): void {
       window.clearInterval(freshnessTimer);
       freshnessTimer = null;
     }
+    clearRetryTimers();
+    state.retryBlockedUntilMs = 0;
+    lastRenderedStale = false;
 
     state.phase = 'idle';
     state.loadingStep = '';
@@ -701,8 +787,8 @@ export function bootstrapMainApp(): void {
         } catch (err) {
           if (policy.getGeneration() !== flowGen) return;
           state.balance = null;
-          if (err instanceof PolicyError && err.kind === 'rate_limited_429' && err.retryAfterSeconds) {
-            state.retryBlockedUntilMs = Date.now() + err.retryAfterSeconds * 1000;
+          if (err instanceof PolicyError && err.kind === 'rate_limited_429') {
+            scheduleRetryCooldown(err.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC);
           }
           state.balanceError =
             err instanceof SessionError || err instanceof PolicyError || err instanceof Error
@@ -744,8 +830,8 @@ export function bootstrapMainApp(): void {
         } catch (err) {
           if (policy.getGeneration() !== flowGen) return;
           state.quote = null;
-          if (err instanceof PolicyError && err.kind === 'rate_limited_429' && err.retryAfterSeconds) {
-            state.retryBlockedUntilMs = Date.now() + err.retryAfterSeconds * 1000;
+          if (err instanceof PolicyError && err.kind === 'rate_limited_429') {
+            scheduleRetryCooldown(err.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC);
           }
           state.quoteError =
             err instanceof Error ? err.message : 'Signed public quote could not be verified.';
@@ -806,8 +892,8 @@ export function bootstrapMainApp(): void {
       announcePolite(computeDecision());
     } catch (err) {
       if (policy.getGeneration() !== flowGen) return;
-      if (err instanceof PolicyError && err.kind === 'rate_limited_429' && err.retryAfterSeconds) {
-        state.retryBlockedUntilMs = Date.now() + err.retryAfterSeconds * 1000;
+      if (err instanceof PolicyError && err.kind === 'rate_limited_429') {
+        scheduleRetryCooldown(err.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SEC);
       }
       state.quoteError =
         err instanceof Error ? err.message : 'Unable to complete verification check.';
@@ -824,6 +910,9 @@ export function bootstrapMainApp(): void {
   // --- Event wiring ---
 
   primaryActionBtn.addEventListener('click', () => {
+    if (state.retryBlockedUntilMs > Date.now() && (lastRenderedStale || state.quote === null)) {
+      return;
+    }
     if (state.phase === 'idle' || state.phase === 'error' || state.quote === null) {
       void runOneLotCheck({ useWallet: false });
       return;
@@ -851,64 +940,31 @@ export function bootstrapMainApp(): void {
     }
   });
 
-  // IME-safe numeric target input (spec §2, §4 & T03-T05, T55)
-  targetInput.addEventListener('compositionend', (event) => {
-    lastCompositionEndAt = event.timeStamp;
-  });
-
-  targetInput.addEventListener('input', () => {
-    state.inputRaw = targetInput.value;
-    state.userHasEditedTarget = true;
-    const parsed = parseTargetUsdc(targetInput.value, getDecimals());
-    if (!parsed.ok) {
-      state.inputError = parsed.message;
+  // Shared IME-safe numeric target input (spec §2, §4, P1-5, T03-T05, T55)
+  targetInputHandle = attachTargetInputHandlers(targetInput, {
+    getDecimals,
+    getCurrentTarget: () => state.targetAtomic,
+    getLastCommittedTarget: () => lastCommittedTarget,
+    onValidLiveValue: (raw, atomic) => {
+      state.inputRaw = raw;
+      state.userHasEditedTarget = true;
+      state.inputError = null;
+      state.targetAtomic = atomic;
+      expandAxisIfNeeded();
       render();
-      return;
-    }
-    state.inputError = null;
-    state.targetAtomic = parsed.atomic;
-    expandAxisIfNeeded();
-    render();
-  });
-
-  targetInput.addEventListener('keydown', (event: KeyboardEvent) => {
-    // IME composition guard (including Safari keyCode === 229 & compositionend timestamp window)
-    if (
-      event.isComposing ||
-      event.keyCode === 229 ||
-      (lastCompositionEndAt !== null && Math.abs(event.timeStamp - lastCompositionEndAt) < 50)
-    ) {
-      return;
-    }
-
-    const decimals = getDecimals();
-    const u = centUnit(decimals);
-    const step = event.shiftKey ? 100n * u : u;
-
-    if (event.key === 'ArrowUp' || event.key === 'ArrowRight') {
-      event.preventDefault();
-      const base = state.targetAtomic ?? lastCommittedTarget ?? u;
-      applyTargetValue(base + step, { commit: true });
-    } else if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') {
-      event.preventDefault();
-      const base = state.targetAtomic ?? lastCommittedTarget ?? u;
-      const next = base > step ? base - step : u;
-      applyTargetValue(next, { commit: true });
-    } else if (event.key === 'Enter') {
-      event.preventDefault();
-      const parsed = parseTargetUsdc(targetInput.value, decimals);
-      if (parsed.ok) {
-        applyTargetValue(parsed.atomic, { commit: true });
-      } else {
-        state.inputError = parsed.message;
-        render();
-      }
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      if (lastCommittedTarget !== null) {
-        applyTargetValue(lastCommittedTarget, { commit: false });
-      }
-    }
+    },
+    onInvalidLiveValue: (raw, message) => {
+      state.inputRaw = raw;
+      state.userHasEditedTarget = true;
+      state.inputError = message;
+      render();
+    },
+    onStepOrCommit: (atomic) => {
+      applyTargetValue(atomic, { commit: true });
+    },
+    onRevert: (committedAtomic) => {
+      applyTargetValue(committedAtomic, { commit: false });
+    },
   });
 
   // Synced range slider (live preview on input, polite announce only on change/release)
@@ -962,4 +1018,6 @@ export function bootstrapMainApp(): void {
   render();
 }
 
-bootstrapMainApp();
+if (typeof document !== 'undefined' && document.getElementById('app-main')) {
+  bootstrapMainApp();
+}
