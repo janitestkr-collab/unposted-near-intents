@@ -43,6 +43,7 @@ import {
 import { FreshnessExpiryScheduler } from '../../src/partner.ts';
 import {
   DiagnosticCooldownTracker,
+  DiagnosticProbeTracker,
   buildAnonymousSummary,
   formatFreshnessText,
   updateProofDiagnosticCooldowns,
@@ -1264,4 +1265,117 @@ test('R2 regressions: slider Shift+Arrows/Enter/Escape and per-diagnostic 429 co
   assert.equal(basicBtn.textContent, 'Check basic access');
   assert.equal(advBtn.disabled, true);
   assert.equal(advBtn.textContent, 'Retry confidential quote in 59s');
+});
+
+test('R3 P1-1 regression: diagnostic probe sequence/abort lock and cross-button disable sync', () => {
+  const tracker = new DiagnosticProbeTracker();
+  assert.equal(tracker.isBusy(), false);
+  assert.equal(tracker.isBusy('basic'), false);
+  assert.equal(tracker.isBusy('advanced'), false);
+
+  // Starting basic locks both basic & cross-starting advanced
+  const basic1 = tracker.begin('basic');
+  assert.ok(basic1 !== null);
+  assert.equal(basic1.seq, 1);
+  assert.equal(basic1.signal.aborted, false);
+  assert.equal(tracker.isBusy('basic'), true);
+  assert.equal(tracker.isBusy('advanced'), false);
+  assert.equal(tracker.isBusy(), true);
+  assert.equal(tracker.isCurrent('basic', basic1.seq), true);
+  assert.equal(tracker.begin('advanced'), null, 'must block cross-starting advanced while basic is busy');
+  assert.equal(tracker.begin('basic'), null, 'must block overlapping basic probe');
+
+  // abortAll bumps both sequences, aborts active controller, and clears busy immediately
+  tracker.abortAll();
+  assert.equal(basic1.signal.aborted, true, 'abortAll must abort active basic probe');
+  assert.equal(tracker.isBusy(), false);
+  assert.equal(tracker.isBusy('basic'), false);
+  assert.equal(tracker.isCurrent('basic', basic1.seq), false);
+  assert.equal(tracker.getSequence('basic'), 2);
+  assert.equal(tracker.getSequence('advanced'), 1);
+
+  // Starting a new advanced probe after abortAll must NOT be clobbered by stale basic1 finish
+  const adv1 = tracker.begin('advanced');
+  assert.ok(adv1 !== null);
+  assert.equal(adv1.seq, 2);
+  assert.equal(tracker.finish('basic', basic1.seq), false, 'stale basic finish must be ignored');
+  assert.equal(tracker.isBusy('advanced'), true);
+  assert.equal(tracker.isCurrent('advanced', adv1.seq), true);
+
+  // Normal finish clears busy and controller cleanly
+  assert.equal(tracker.finish('advanced', adv1.seq), true);
+  assert.equal(tracker.isBusy(), false);
+  assert.equal(tracker.isBusy('advanced'), false);
+  assert.equal(tracker.finish('advanced', adv1.seq), true); // idempotent for same seq when idle
+
+  // Button lock sync preserves busy & countdown labels while disabling Return to public quote & wallet
+  const basicBtn = createMockButton('Check basic access', { 'data-diagnostic-btn': 'basic' });
+  const advBtn = createMockButton('Retry confidential quote', {
+    'data-diagnostic-btn': 'advanced',
+    'data-idle-label': 'Retry confidential quote',
+  });
+  const pubBtn = createMockButton('Return to public quote', { 'data-diagnostic-btn': 'public' });
+  const walletBtn = createMockButton('Connect EVM wallet (read-only)', {
+    'data-focus-key': 'connect-wallet',
+  });
+  const container = {
+    querySelector(sel: string) {
+      if (sel === '[data-diagnostic-btn="basic"]') return basicBtn;
+      if (sel === '[data-diagnostic-btn="advanced"]') return advBtn;
+      if (sel === '[data-diagnostic-btn="public"]') return pubBtn;
+      if (sel === '[data-focus-key="connect-wallet"]') return walletBtn;
+      return null;
+    },
+  } as unknown as HTMLElement;
+
+  // Case 1: basic busy while advanced has active cooldown -> preserves countdown, disables public & wallet
+  updateProofDiagnosticCooldowns(container, {
+    basicRemainingSec: 0,
+    advancedRemainingSec: 2,
+    publicRemainingSec: 0,
+    basicBusy: true,
+    advancedBusy: false,
+    flowLoading: false,
+  });
+  assert.equal(basicBtn.disabled, true);
+  assert.equal(basicBtn.textContent, 'Checking basic access…');
+  assert.equal(advBtn.disabled, true);
+  assert.equal(advBtn.textContent, 'Retry confidential quote in 2s');
+  assert.equal(pubBtn.disabled, true);
+  assert.equal(pubBtn.textContent, 'Return to public quote');
+  assert.equal(walletBtn.disabled, true);
+
+  // Case 2: advanced busy during loading branch -> shows Requesting confidential quote…, disables basic/public/wallet
+  updateProofDiagnosticCooldowns(container, {
+    basicRemainingSec: 0,
+    advancedRemainingSec: 0,
+    publicRemainingSec: 0,
+    basicBusy: false,
+    advancedBusy: true,
+    flowLoading: true,
+  });
+  assert.equal(advBtn.disabled, true);
+  assert.equal(advBtn.textContent, 'Requesting confidential quote…');
+  assert.equal(basicBtn.disabled, true);
+  assert.equal(basicBtn.textContent, 'Check basic access');
+  assert.equal(pubBtn.disabled, true);
+  assert.equal(pubBtn.textContent, 'Return to public quote');
+  assert.equal(walletBtn.disabled, true);
+
+  // Case 3: all unlocked -> all enabled with idle labels
+  updateProofDiagnosticCooldowns(container, {
+    basicRemainingSec: 0,
+    advancedRemainingSec: 0,
+    publicRemainingSec: 0,
+    basicBusy: false,
+    advancedBusy: false,
+    flowLoading: false,
+  });
+  assert.equal(basicBtn.disabled, false);
+  assert.equal(basicBtn.textContent, 'Check basic access');
+  assert.equal(advBtn.disabled, false);
+  assert.equal(advBtn.textContent, 'Retry confidential quote');
+  assert.equal(pubBtn.disabled, false);
+  assert.equal(pubBtn.textContent, 'Return to public quote');
+  assert.equal(walletBtn.disabled, false);
 });

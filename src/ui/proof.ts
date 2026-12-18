@@ -30,9 +30,71 @@ export interface ProofViewModel {
   readonly publicRetryRemainingSec?: number;
   readonly basicProbeBusy?: boolean;
   readonly advancedProbeBusy?: boolean;
+  readonly flowLoading?: boolean;
 }
 
 export type DiagnosticProbeKind = 'basic' | 'advanced';
+
+export interface ActiveDiagnosticProbe {
+  readonly kind: DiagnosticProbeKind;
+  readonly seq: number;
+  readonly signal: AbortSignal;
+}
+
+export class DiagnosticProbeTracker {
+  private readonly slots: Record<
+    DiagnosticProbeKind,
+    { seq: number; busy: boolean; controller: AbortController | null }
+  > = {
+    basic: { seq: 0, busy: false, controller: null },
+    advanced: { seq: 0, busy: false, controller: null },
+  };
+
+  isBusy(kind?: DiagnosticProbeKind): boolean {
+    if (kind) return this.slots[kind].busy;
+    return this.slots.basic.busy || this.slots.advanced.busy;
+  }
+
+  getSequence(kind: DiagnosticProbeKind): number {
+    return this.slots[kind].seq;
+  }
+
+  begin(kind: DiagnosticProbeKind): ActiveDiagnosticProbe | null {
+    if (this.isBusy()) return null;
+    const slot = this.slots[kind];
+    slot.seq += 1;
+    slot.busy = true;
+    const controller = new AbortController();
+    slot.controller = controller;
+    return { kind, seq: slot.seq, signal: controller.signal };
+  }
+
+  isCurrent(kind: DiagnosticProbeKind, seq: number): boolean {
+    const slot = this.slots[kind];
+    return slot.seq === seq && slot.busy;
+  }
+
+  finish(kind: DiagnosticProbeKind, seq: number): boolean {
+    const slot = this.slots[kind];
+    if (slot.seq !== seq) return false;
+    slot.busy = false;
+    slot.controller = null;
+    return true;
+  }
+
+  abortAll(): void {
+    for (const kind of ['basic', 'advanced'] as const) {
+      const slot = this.slots[kind];
+      slot.seq += 1;
+      const controller = slot.controller;
+      slot.controller = null;
+      slot.busy = false;
+      if (controller) {
+        controller.abort();
+      }
+    }
+  }
+}
 
 export class DiagnosticCooldownTracker {
   private readonly blockedUntilMs: Record<DiagnosticProbeKind, number> = {
@@ -93,6 +155,7 @@ export interface ProofDiagnosticButtonState {
   readonly publicRemainingSec?: number;
   readonly basicBusy?: boolean;
   readonly advancedBusy?: boolean;
+  readonly flowLoading?: boolean;
 }
 
 export interface ProofPanelActions {
@@ -159,6 +222,7 @@ function applyBasicButtonState(
   btn: HTMLButtonElement,
   remainingSec: number,
   busy: boolean,
+  lockedByOther: boolean,
 ): void {
   if (busy) {
     btn.disabled = true;
@@ -166,6 +230,9 @@ function applyBasicButtonState(
   } else if (remainingSec > 0) {
     btn.disabled = true;
     btn.textContent = `Retry basic access in ${remainingSec}s`;
+  } else if (lockedByOther) {
+    btn.disabled = true;
+    btn.textContent = 'Check basic access';
   } else {
     btn.disabled = false;
     btn.textContent = 'Check basic access';
@@ -177,6 +244,7 @@ function applyAdvancedButtonState(
   remainingSec: number,
   busy: boolean,
   idleLabel: string,
+  lockedByOther: boolean,
 ): void {
   if (busy) {
     btn.disabled = true;
@@ -184,6 +252,9 @@ function applyAdvancedButtonState(
   } else if (remainingSec > 0) {
     btn.disabled = true;
     btn.textContent = `Retry confidential quote in ${remainingSec}s`;
+  } else if (lockedByOther) {
+    btn.disabled = true;
+    btn.textContent = idleLabel;
   } else {
     btn.disabled = false;
     btn.textContent = idleLabel;
@@ -193,10 +264,14 @@ function applyAdvancedButtonState(
 function applyPublicButtonState(
   btn: HTMLButtonElement,
   remainingSec: number,
+  locked: boolean,
 ): void {
   if (remainingSec > 0) {
     btn.disabled = true;
     btn.textContent = `Retry public quote in ${remainingSec}s`;
+  } else if (locked) {
+    btn.disabled = true;
+    btn.textContent = 'Return to public quote';
   } else {
     btn.disabled = false;
     btn.textContent = 'Return to public quote';
@@ -209,18 +284,34 @@ export function updateProofDiagnosticCooldowns(
   container: HTMLElement,
   diag: ProofDiagnosticButtonState,
 ): void {
+  const basicBusy = Boolean(diag.basicBusy);
+  const advancedBusy = Boolean(diag.advancedBusy);
+  const flowLoading = Boolean(diag.flowLoading);
+  const flowLocked = basicBusy || advancedBusy || flowLoading;
+  const publicRemainingSec = diag.publicRemainingSec ?? 0;
+
   const basicBtn = container.querySelector<HTMLButtonElement>('[data-diagnostic-btn="basic"]');
   if (basicBtn) {
-    applyBasicButtonState(basicBtn, diag.basicRemainingSec, Boolean(diag.basicBusy));
+    applyBasicButtonState(basicBtn, diag.basicRemainingSec, basicBusy, advancedBusy || flowLoading);
   }
   const advBtn = container.querySelector<HTMLButtonElement>('[data-diagnostic-btn="advanced"]');
   if (advBtn) {
     const idleLabel = advBtn.getAttribute('data-idle-label') || 'Try confidential quote';
-    applyAdvancedButtonState(advBtn, diag.advancedRemainingSec, Boolean(diag.advancedBusy), idleLabel);
+    applyAdvancedButtonState(
+      advBtn,
+      diag.advancedRemainingSec,
+      advancedBusy,
+      idleLabel,
+      basicBusy || flowLoading,
+    );
   }
   const pubBtn = container.querySelector<HTMLButtonElement>('[data-diagnostic-btn="public"]');
   if (pubBtn) {
-    applyPublicButtonState(pubBtn, diag.publicRemainingSec ?? 0);
+    applyPublicButtonState(pubBtn, publicRemainingSec, flowLocked);
+  }
+  const walletBtn = container.querySelector<HTMLButtonElement>('[data-focus-key="connect-wallet"]');
+  if (walletBtn) {
+    walletBtn.disabled = flowLocked || publicRemainingSec > 0;
   }
 }
 
@@ -443,6 +534,12 @@ export function renderProofPanel(
   });
   actionRow.appendChild(copyBtn);
 
+  const basicBusy = Boolean(vm.basicProbeBusy);
+  const advancedBusy = Boolean(vm.advancedProbeBusy);
+  const flowLoading = Boolean(vm.flowLoading);
+  const flowLocked = basicBusy || advancedBusy || flowLoading;
+  const publicRemainingSec = vm.publicRetryRemainingSec ?? 0;
+
   if (!vm.isPartnerPage && actions.onCheckBasicAccess) {
     const basicBtn = el('button', 'secondary-btn', 'Check basic access');
     basicBtn.type = 'button';
@@ -451,7 +548,8 @@ export function renderProofPanel(
     applyBasicButtonState(
       basicBtn,
       vm.basicRetryRemainingSec ?? 0,
-      Boolean(vm.basicProbeBusy),
+      basicBusy,
+      advancedBusy || flowLoading,
     );
     basicBtn.addEventListener('click', actions.onCheckBasicAccess);
     actionRow.appendChild(basicBtn);
@@ -467,8 +565,9 @@ export function renderProofPanel(
       applyAdvancedButtonState(
         switchBtn,
         vm.advancedRetryRemainingSec ?? 0,
-        Boolean(vm.advancedProbeBusy),
+        advancedBusy,
         'Try confidential quote',
+        basicBusy || flowLoading,
       );
       switchBtn.addEventListener('click', () => actions.onSwitchQuoteMode?.('advanced'));
       actionRow.appendChild(switchBtn);
@@ -482,8 +581,9 @@ export function renderProofPanel(
         applyAdvancedButtonState(
           retryAdvBtn,
           vm.advancedRetryRemainingSec ?? 0,
-          Boolean(vm.advancedProbeBusy),
+          advancedBusy,
           'Retry confidential quote',
+          basicBusy || flowLoading,
         );
         retryAdvBtn.addEventListener('click', () => actions.onSwitchQuoteMode?.('advanced'));
         actionRow.appendChild(retryAdvBtn);
@@ -492,7 +592,7 @@ export function renderProofPanel(
       switchBtn.type = 'button';
       switchBtn.setAttribute('data-focus-key', 'switch-mode');
       switchBtn.setAttribute('data-diagnostic-btn', 'public');
-      applyPublicButtonState(switchBtn, vm.publicRetryRemainingSec ?? 0);
+      applyPublicButtonState(switchBtn, publicRemainingSec, flowLocked);
       switchBtn.addEventListener('click', () => actions.onSwitchQuoteMode?.('public'));
       actionRow.appendChild(switchBtn);
     }
@@ -573,6 +673,7 @@ export function renderProofPanel(
       const walletBtn = el('button', 'secondary-btn', 'Connect EVM wallet (read-only)');
       walletBtn.type = 'button';
       walletBtn.setAttribute('data-focus-key', 'connect-wallet');
+      walletBtn.disabled = flowLocked || publicRemainingSec > 0;
       walletBtn.addEventListener('click', actions.onConnectWallet);
       acctActions.appendChild(walletBtn);
     }

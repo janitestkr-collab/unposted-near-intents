@@ -40,6 +40,7 @@ import {
 import type { VerifiedQuote, VerifiedTokenCatalog } from './net/validate.ts';
 import {
   DiagnosticCooldownTracker,
+  DiagnosticProbeTracker,
   renderProofPanel,
   updateProofDiagnosticCooldowns,
   updateProofFreshnessText,
@@ -191,6 +192,7 @@ export function bootstrapMainApp(): void {
   };
 
   const diagnosticCooldowns = new DiagnosticCooldownTracker();
+  const diagnosticProbes = new DiagnosticProbeTracker();
   let activeFlowController: AbortController | null = null;
   let freshnessTimer: number | null = null;
   let retryCountdownTimer: number | null = null;
@@ -202,10 +204,15 @@ export function bootstrapMainApp(): void {
     basic: { interval: null, timeout: null },
     advanced: { interval: null, timeout: null },
   };
-  let basicProbeBusy = false;
-  let advancedProbeBusy = false;
   let lastRenderedStale = false;
   let targetInputHandle: TargetInputHandle | null = null;
+
+  const isAnyFlowOrProbeBusy = (): boolean =>
+    state.phase === 'loading' || diagnosticProbes.isBusy();
+
+  const abortPendingDiagnostics = (): void => {
+    diagnosticProbes.abortAll();
+  };
 
   const getDecimals = (): number => state.catalog?.usdc.decimals ?? CANONICAL_DECIMALS;
 
@@ -373,7 +380,7 @@ export function bootstrapMainApp(): void {
       sublineNote.textContent = '';
       sublineNote.setAttribute('data-tone', 'neutral');
       primaryActionBtn.textContent = 'Check one lot';
-      primaryActionBtn.disabled = false;
+      primaryActionBtn.disabled = isAnyFlowOrProbeBusy();
       primaryActionBtn.setAttribute('aria-expanded', 'false');
       primaryActionBtn.removeAttribute('aria-busy');
       evidenceFacts.textContent = buildEvidenceFactsLine();
@@ -390,6 +397,7 @@ export function bootstrapMainApp(): void {
       primaryActionBtn.textContent = state.quote ? 'Refreshing quote…' : 'Checking one lot…';
       primaryActionBtn.disabled = true;
       primaryActionBtn.setAttribute('aria-busy', 'true');
+      syncProofDiagnosticButtons();
       evidenceFacts.textContent = buildEvidenceFactsLine();
     if (evidencePrivacy) {
       evidencePrivacy.textContent = state.userHasEditedTarget
@@ -502,6 +510,7 @@ export function bootstrapMainApp(): void {
     const now = Date.now();
     const retryWaitSec =
       state.retryBlockedUntilMs > now ? Math.ceil((state.retryBlockedUntilMs - now) / 1000) : 0;
+    const flowLocked = isAnyFlowOrProbeBusy();
 
     if (retryWaitSec > 0 && (isStale || state.quote === null)) {
       primaryActionBtn.textContent = `Retry in ${retryWaitSec}s`;
@@ -509,7 +518,7 @@ export function bootstrapMainApp(): void {
       primaryActionBtn.setAttribute('aria-expanded', 'false');
     } else if (isStale || state.quote === null) {
       primaryActionBtn.textContent = 'Refresh quote';
-      primaryActionBtn.disabled = false;
+      primaryActionBtn.disabled = flowLocked;
       primaryActionBtn.setAttribute('aria-expanded', 'false');
     } else {
       primaryActionBtn.textContent = state.proofOpen ? 'Hide proof' : 'Inspect proof';
@@ -548,8 +557,9 @@ export function bootstrapMainApp(): void {
           basicRetryRemainingSec: diagnosticCooldowns.getRemainingSec('basic', now),
           advancedRetryRemainingSec: diagnosticCooldowns.getRemainingSec('advanced', now),
           publicRetryRemainingSec: retryWaitSec,
-          basicProbeBusy,
-          advancedProbeBusy,
+          basicProbeBusy: diagnosticProbes.isBusy('basic'),
+          advancedProbeBusy: diagnosticProbes.isBusy('advanced'),
+          flowLoading: false,
         },
         {
           onCheckBasicAccess: () => {
@@ -559,6 +569,7 @@ export function bootstrapMainApp(): void {
             void switchQuoteMode(mode);
           },
           onConnectWallet: () => {
+            if (isAnyFlowOrProbeBusy() || state.retryBlockedUntilMs > Date.now()) return;
             void runOneLotCheck({ useWallet: true });
           },
           onCopyAnonymousSummary: async (summaryText) => {
@@ -588,7 +599,36 @@ export function bootstrapMainApp(): void {
     }
   };
 
+  const syncPrimaryFlowButtonLock = (nowMs: number = Date.now()): void => {
+    if (state.phase === 'loading') {
+      primaryActionBtn.disabled = true;
+      return;
+    }
+    const isFlowStartingState =
+      state.phase === 'idle' ||
+      state.phase === 'error' ||
+      lastRenderedStale ||
+      state.quote === null;
+    if (!isFlowStartingState) return;
+    const retryWaitSec =
+      state.retryBlockedUntilMs > nowMs
+        ? Math.ceil((state.retryBlockedUntilMs - nowMs) / 1000)
+        : 0;
+    const flowLocked = isAnyFlowOrProbeBusy();
+    if (retryWaitSec > 0 && (lastRenderedStale || state.quote === null)) {
+      primaryActionBtn.textContent = `Retry in ${retryWaitSec}s`;
+      primaryActionBtn.disabled = true;
+    } else if (state.phase === 'idle') {
+      primaryActionBtn.textContent = 'Check one lot';
+      primaryActionBtn.disabled = flowLocked;
+    } else {
+      primaryActionBtn.textContent = 'Refresh quote';
+      primaryActionBtn.disabled = flowLocked;
+    }
+  };
+
   const syncProofDiagnosticButtons = (nowMs: number = Date.now()): void => {
+    syncPrimaryFlowButtonLock(nowMs);
     if (!state.proofOpen) return;
     const publicRemainingSec =
       state.retryBlockedUntilMs > nowMs
@@ -598,8 +638,9 @@ export function bootstrapMainApp(): void {
       basicRemainingSec: diagnosticCooldowns.getRemainingSec('basic', nowMs),
       advancedRemainingSec: diagnosticCooldowns.getRemainingSec('advanced', nowMs),
       publicRemainingSec,
-      basicBusy: basicProbeBusy,
-      advancedBusy: advancedProbeBusy,
+      basicBusy: diagnosticProbes.isBusy('basic'),
+      advancedBusy: diagnosticProbes.isBusy('advanced'),
+      flowLoading: state.phase === 'loading',
     });
   };
 
@@ -656,6 +697,8 @@ export function bootstrapMainApp(): void {
         clearRetryTimers();
         if (state.phase !== 'loading') {
           render();
+        } else {
+          syncProofDiagnosticButtons(now);
         }
         return;
       }
@@ -701,6 +744,7 @@ export function bootstrapMainApp(): void {
       activeFlowController.abort();
       activeFlowController = null;
     }
+    abortPendingDiagnostics();
     policy.bumpGeneration();
     session.wipe();
     if (freshnessTimer !== null) {
@@ -710,8 +754,6 @@ export function bootstrapMainApp(): void {
     clearRetryTimers();
     clearDiagnosticTimers();
     diagnosticCooldowns.clear();
-    basicProbeBusy = false;
-    advancedProbeBusy = false;
     state.retryBlockedUntilMs = 0;
     lastRenderedStale = false;
 
@@ -740,20 +782,25 @@ export function bootstrapMainApp(): void {
   };
 
   const runBasicAccessProbe = async (): Promise<void> => {
-    if (!state.catalog || basicProbeBusy || diagnosticCooldowns.isBlocked('basic')) return;
+    if (!state.catalog || isAnyFlowOrProbeBusy() || diagnosticCooldowns.isBlocked('basic')) return;
     const gen = policy.getGeneration();
-    basicProbeBusy = true;
+    const activeProbe = diagnosticProbes.begin('basic');
+    if (!activeProbe) return;
     syncProofDiagnosticButtons();
-    const controller = new AbortController();
     try {
       const probe = await probeConfidentialAccess({
         policy,
         originAsset: state.catalog.bnb.assetId,
         destinationAsset: state.catalog.usdc.assetId,
         level: 'basic',
-        signal: controller.signal,
+        signal: activeProbe.signal,
       });
-      if (policy.getGeneration() !== gen) return;
+      if (
+        policy.getGeneration() !== gen ||
+        !diagnosticProbes.isCurrent('basic', activeProbe.seq)
+      ) {
+        return;
+      }
       state.basicProbe = probe;
       if (
         probe.kind === 'error' &&
@@ -763,8 +810,7 @@ export function bootstrapMainApp(): void {
       }
       policy.markSnapshotRequestBaseline();
     } finally {
-      if (policy.getGeneration() === gen) {
-        basicProbeBusy = false;
+      if (diagnosticProbes.finish('basic', activeProbe.seq) && policy.getGeneration() === gen) {
         render();
       }
     }
@@ -774,9 +820,10 @@ export function bootstrapMainApp(): void {
     if (!state.catalog) return;
 
     if (mode === 'advanced') {
-      if (advancedProbeBusy || diagnosticCooldowns.isBlocked('advanced')) return;
+      if (isAnyFlowOrProbeBusy() || diagnosticCooldowns.isBlocked('advanced')) return;
       const gen = policy.getGeneration();
-      advancedProbeBusy = true;
+      const activeProbe = diagnosticProbes.begin('advanced');
+      if (!activeProbe) return;
       state.activeQuoteMode = 'advanced';
       // Spec §2 line 37 + T48: deactivate prior public Q; never auto-fallback on failure
       state.quote = null;
@@ -791,8 +838,14 @@ export function bootstrapMainApp(): void {
           originAsset: state.catalog.bnb.assetId,
           destinationAsset: state.catalog.usdc.assetId,
           level: 'advanced',
+          signal: activeProbe.signal,
         });
-        if (policy.getGeneration() !== gen) return;
+        if (
+          policy.getGeneration() !== gen ||
+          !diagnosticProbes.isCurrent('advanced', activeProbe.seq)
+        ) {
+          return;
+        }
 
         state.advancedProbe = probe;
         if (probe.kind === 'verified_quote') {
@@ -816,15 +869,20 @@ export function bootstrapMainApp(): void {
         }
         policy.markSnapshotRequestBaseline();
       } finally {
-        if (policy.getGeneration() === gen) {
-          advancedProbeBusy = false;
+        if (
+          diagnosticProbes.finish('advanced', activeProbe.seq) &&
+          policy.getGeneration() === gen
+        ) {
+          if (state.phase === 'loading') {
+            state.phase = 'ready';
+          }
           render();
         }
       }
       return;
     }
 
-    if (state.retryBlockedUntilMs > Date.now()) return;
+    if (isAnyFlowOrProbeBusy() || state.retryBlockedUntilMs > Date.now()) return;
     // Explicit return to public quote requires a fresh verified quote
     state.activeQuoteMode = 'public';
     state.confidentialUnavailable = false;
@@ -835,6 +893,7 @@ export function bootstrapMainApp(): void {
     if (activeFlowController) {
       activeFlowController.abort();
     }
+    abortPendingDiagnostics();
     const flowController = new AbortController();
     activeFlowController = flowController;
 
@@ -1028,15 +1087,22 @@ export function bootstrapMainApp(): void {
   // --- Event wiring ---
 
   primaryActionBtn.addEventListener('click', () => {
-    if (state.retryBlockedUntilMs > Date.now() && (lastRenderedStale || state.quote === null)) {
-      return;
-    }
-    if (state.phase === 'idle' || state.phase === 'error' || state.quote === null) {
-      void runOneLotCheck({ useWallet: false });
-      return;
-    }
+    if (state.phase === 'loading') return;
     const fresh = computeFreshnessNow();
-    if (fresh && !fresh.fresh) {
+    const needsFlow =
+      state.phase === 'idle' ||
+      state.phase === 'error' ||
+      state.quote === null ||
+      Boolean(fresh && !fresh.fresh);
+    if (needsFlow) {
+      if (isAnyFlowOrProbeBusy()) return;
+      if (state.retryBlockedUntilMs > Date.now() && (lastRenderedStale || state.quote === null)) {
+        return;
+      }
+      if (state.phase === 'idle' || state.phase === 'error' || state.quote === null) {
+        void runOneLotCheck({ useWallet: false });
+        return;
+      }
       void runOneLotCheck({ useWallet: session.getMode() === 'wallet' });
       return;
     }

@@ -976,6 +976,359 @@ async function main() {
     assert.equal(diagAdvancedHits, 2, 'R2 P1-2: manual advanced click after expiry must send 1 call');
 
     cdp.off('Fetch.requestPaused', onDiag429Fetch);
+
+    // --- 7d. R3 P1-1 Delayed Diagnostic Probes & Mid-Flight Clear Session Regressions ---
+    let delayedMode = 'delayed-basic-401';
+    let delayedBasicHits = 0;
+    let delayedAdvHits = 0;
+    let delayedAbortBasicHits = 0;
+    const delayedTimers = new Set();
+    let delayedFetchStopped = false;
+
+    const scheduleDelayedFulfill = (delayMs, fn) => {
+      const id = setTimeout(async () => {
+        delayedTimers.delete(id);
+        if (delayedFetchStopped) return;
+        try {
+          await fn();
+        } catch {
+          // Request may already be aborted (e.g. Clear session mid-flight)
+        }
+      }, delayMs);
+      delayedTimers.add(id);
+    };
+
+    const onDelayedDiagFetch = async (p) => {
+      if (p.request.method === 'OPTIONS') {
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: p.requestId,
+          responseCode: 204,
+          responseHeaders: [
+            { name: 'Access-Control-Allow-Origin', value: '*' },
+            { name: 'Access-Control-Allow-Headers', value: 'content-type, authorization, x-api-key' },
+            { name: 'Access-Control-Allow-Methods', value: 'GET, POST, OPTIONS' },
+          ],
+          body: '',
+        });
+        return;
+      }
+      const body = JSON.parse(p.request.postData || '{}');
+      const level = body.confidentiality;
+      if (level === 'public') {
+        await cdp.send('Fetch.continueRequest', { requestId: p.requestId });
+        return;
+      }
+      if (level === 'basic') {
+        if (delayedMode === 'delayed-basic-401') {
+          delayedBasicHits += 1;
+          scheduleDelayedFulfill(1200, () =>
+            cdp.send('Fetch.fulfillRequest', {
+              requestId: p.requestId,
+              responseCode: 401,
+              responseHeaders: [
+                { name: 'Content-Type', value: 'application/json' },
+                { name: 'Access-Control-Allow-Origin', value: '*' },
+              ],
+              body: b64Json({ message: 'Unauthorized' }),
+            }),
+          );
+          return;
+        }
+        if (delayedMode === 'delayed-basic-abort') {
+          delayedAbortBasicHits += 1;
+          scheduleDelayedFulfill(1200, () =>
+            cdp.send('Fetch.fulfillRequest', {
+              requestId: p.requestId,
+              responseCode: 401,
+              responseHeaders: [
+                { name: 'Content-Type', value: 'application/json' },
+                { name: 'Access-Control-Allow-Origin', value: '*' },
+              ],
+              body: b64Json({ message: 'Unauthorized' }),
+            }),
+          );
+          return;
+        }
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: p.requestId,
+          responseCode: 401,
+          responseHeaders: [
+            { name: 'Content-Type', value: 'application/json' },
+            { name: 'Access-Control-Allow-Origin', value: '*' },
+          ],
+          body: b64Json({ message: 'Unauthorized' }),
+        });
+        return;
+      }
+      if (level === 'advanced') {
+        if (delayedMode === 'delayed-adv-429') {
+          delayedAdvHits += 1;
+          if (delayedAdvHits === 1) {
+            scheduleDelayedFulfill(1200, () =>
+              cdp.send('Fetch.fulfillRequest', {
+                requestId: p.requestId,
+                responseCode: 429,
+                responseHeaders: [
+                  { name: 'Content-Type', value: 'application/json' },
+                  { name: 'Access-Control-Allow-Origin', value: '*' },
+                  { name: 'Access-Control-Expose-Headers', value: 'Retry-After' },
+                  { name: 'Retry-After', value: '2' },
+                ],
+                body: b64Json({ message: 'delayed advanced probe rate limited' }),
+              }),
+            );
+            return;
+          }
+        }
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: p.requestId,
+          responseCode: 401,
+          responseHeaders: [
+            { name: 'Content-Type', value: 'application/json' },
+            { name: 'Access-Control-Allow-Origin', value: '*' },
+          ],
+          body: b64Json({ message: 'Unauthorized' }),
+        });
+        return;
+      }
+      await cdp.send('Fetch.continueRequest', { requestId: p.requestId });
+    };
+    cdp.on('Fetch.requestPaused', onDelayedDiagFetch);
+
+    // 7d-1: Delayed Check basic access (1.2s, 401)
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="basic"]').click()`);
+    await new Promise((r) => setTimeout(r, 120));
+    const basicMidFlight = await cdp.evalJs(`({
+      basicText: document.querySelector('[data-diagnostic-btn="basic"]')?.textContent?.trim(),
+      basicDisabled: document.querySelector('[data-diagnostic-btn="basic"]')?.disabled,
+      pubText: document.querySelector('[data-diagnostic-btn="public"]')?.textContent?.trim(),
+      pubDisabled: document.querySelector('[data-diagnostic-btn="public"]')?.disabled,
+      advDisabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+      primaryDisabled: document.getElementById('primary-action-btn')?.disabled,
+      walletDisabled: document.querySelector('[data-focus-key="connect-wallet"]')?.disabled,
+    })`);
+    assert.equal(basicMidFlight.basicText, 'Checking basic access…');
+    assert.equal(basicMidFlight.basicDisabled, true);
+    assert.equal(basicMidFlight.pubText, 'Return to public quote');
+    assert.equal(basicMidFlight.pubDisabled, true, 'R3 P1-1: Return to public quote must disable during basic probe');
+    assert.equal(basicMidFlight.advDisabled, true, 'R3 P1-1: advanced button must disable during basic probe');
+    assert.equal(basicMidFlight.primaryDisabled, true, 'R3 P1-1: Refresh quote must disable during basic probe');
+    assert.equal(basicMidFlight.walletDisabled, true, 'R3 P1-1: wallet connect must disable during basic probe');
+
+    const reqsBeforeForcedBasic = providerRequests.length;
+    await cdp.evalJs(`(() => {
+      for (const sel of [
+        '[data-diagnostic-btn="public"]',
+        '[data-diagnostic-btn="advanced"]',
+        '#primary-action-btn',
+        '[data-focus-key="connect-wallet"]',
+      ]) {
+        const b = document.querySelector(sel);
+        if (b) {
+          b.disabled = false;
+          b.click();
+        }
+      }
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      providerRequests.length,
+      reqsBeforeForcedBasic,
+      'R3 P1-1: forced clicks during delayed basic probe must add 0 network calls',
+    );
+
+    await waitForCondition(
+      cdp,
+      `document.querySelector('[data-diagnostic-btn="basic"]')?.textContent?.trim() === 'Check basic access' && document.querySelector('[data-diagnostic-btn="basic"]')?.disabled === false`,
+      5000,
+    );
+    assert.equal(delayedBasicHits, 1);
+    const basicAfter401 = await cdp.evalJs(`({
+      pubDisabled: document.querySelector('[data-diagnostic-btn="public"]')?.disabled,
+      advDisabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+      primaryDisabled: document.getElementById('primary-action-btn')?.disabled,
+    })`);
+    assert.equal(basicAfter401.pubDisabled, false, 'R3 P1-1: Return to public quote must re-enable after basic 401');
+    assert.equal(basicAfter401.advDisabled, false);
+    assert.equal(basicAfter401.primaryDisabled, false);
+
+    // Return to public quote now works cleanly and stays unstuck after close/reopen Inspect proof
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="public"]').click()`);
+    await waitForCondition(
+      cdp,
+      `document.getElementById('primary-action-btn')?.textContent?.trim() === 'Hide proof' && !document.getElementById('ruler-stage').hidden`,
+      20000,
+    );
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(cdp, `document.getElementById('proof-panel').hidden === true`, 5000);
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(cdp, `document.getElementById('proof-panel').hidden === false`, 5000);
+    const afterReopenProof = await cdp.evalJs(`({
+      basicText: document.querySelector('[data-diagnostic-btn="basic"]')?.textContent?.trim(),
+      basicDisabled: document.querySelector('[data-diagnostic-btn="basic"]')?.disabled,
+      advText: document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim(),
+      advDisabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+    })`);
+    assert.equal(afterReopenProof.basicText, 'Check basic access');
+    assert.equal(afterReopenProof.basicDisabled, false, 'R3 P1-1: basic probe must not stay stuck after public return & reopen');
+    assert.equal(afterReopenProof.advText, 'Try confidential quote');
+    assert.equal(afterReopenProof.advDisabled, false);
+
+    // 7d-2: Delayed Retry confidential quote (1.2s, 429, Retry-After: 2)
+    delayedMode = 'instant-401';
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="advanced"]').click()`);
+    await waitForCondition(
+      cdp,
+      `document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim() === 'Retry confidential quote' && document.querySelector('[data-diagnostic-btn="public"]')?.disabled === false`,
+      5000,
+    );
+
+    delayedMode = 'delayed-adv-429';
+    delayedAdvHits = 0;
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="advanced"]').click()`);
+    await new Promise((r) => setTimeout(r, 120));
+    const advMidFlight = await cdp.evalJs(`({
+      advText: document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim(),
+      advDisabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+      pubText: document.querySelector('[data-diagnostic-btn="public"]')?.textContent?.trim(),
+      pubDisabled: document.querySelector('[data-diagnostic-btn="public"]')?.disabled,
+      basicDisabled: document.querySelector('[data-diagnostic-btn="basic"]')?.disabled,
+      primaryDisabled: document.getElementById('primary-action-btn')?.disabled,
+      walletDisabled: document.querySelector('[data-focus-key="connect-wallet"]')?.disabled,
+    })`);
+    assert.equal(advMidFlight.advText, 'Requesting confidential quote…');
+    assert.equal(advMidFlight.advDisabled, true);
+    assert.equal(advMidFlight.pubText, 'Return to public quote');
+    assert.equal(advMidFlight.pubDisabled, true, 'R3 P1-1: Return to public quote must disable during advanced probe');
+    assert.equal(advMidFlight.basicDisabled, true, 'R3 P1-1: basic button must disable during advanced probe');
+    assert.equal(advMidFlight.primaryDisabled, true);
+    assert.equal(advMidFlight.walletDisabled, true);
+
+    const reqsBeforeForcedAdv = providerRequests.length;
+    await cdp.evalJs(`(() => {
+      for (const sel of ['[data-diagnostic-btn="public"]', '[data-diagnostic-btn="basic"]']) {
+        const b = document.querySelector(sel);
+        if (b) {
+          b.disabled = false;
+          b.click();
+        }
+      }
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      providerRequests.length,
+      reqsBeforeForcedAdv,
+      'R3 P1-1: forced clicks during delayed advanced probe must add 0 network calls',
+    );
+
+    await waitForCondition(
+      cdp,
+      `/^Retry confidential quote in [12]s$/.test(document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim() || '')`,
+      5000,
+    );
+    assert.equal(delayedAdvHits, 1);
+    const advCooldownState = await cdp.evalJs(`({
+      advDisabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+      pubDisabled: document.querySelector('[data-diagnostic-btn="public"]')?.disabled,
+      basicDisabled: document.querySelector('[data-diagnostic-btn="basic"]')?.disabled,
+    })`);
+    assert.equal(advCooldownState.advDisabled, true);
+    assert.equal(advCooldownState.pubDisabled, false, 'R3 P1-1: Return to public quote must unlock once advanced 429 settles');
+    assert.equal(advCooldownState.basicDisabled, false);
+
+    // Forced click during cooldown -> 0 calls
+    await cdp.evalJs(`(() => {
+      const b = document.querySelector('[data-diagnostic-btn="advanced"]');
+      b.disabled = false;
+      b.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(delayedAdvHits, 1, 'R3 P1-1: forced advanced click during cooldown must add 0 calls');
+
+    // Wait past 2s cooldown expiry -> 0 auto calls, manual retry sends 1 call and succeeds
+    await new Promise((r) => setTimeout(r, 2250));
+    const advAfterCooldown = await cdp.evalJs(`({
+      text: document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim(),
+      disabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+    })`);
+    assert.equal(advAfterCooldown.disabled, false);
+    assert.equal(advAfterCooldown.text, 'Retry confidential quote');
+    assert.equal(delayedAdvHits, 1, 'R3 P1-1: cooldown expiry must NOT auto-refetch');
+
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="advanced"]').click()`);
+    await waitForCondition(
+      cdp,
+      `(document.getElementById('proof-panel')?.textContent || '').includes('Advanced quote · HTTP 401') && document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled === false`,
+      5000,
+    );
+    assert.equal(delayedAdvHits, 2, 'R3 P1-1: manual advanced retry after cooldown must send 1 call');
+
+    // 7d-3: Mid-flight Clear session aborts and clears busy so next check is unstuck
+    delayedMode = 'delayed-basic-abort';
+    delayedAbortBasicHits = 0;
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="basic"]').click()`);
+    await new Promise((r) => setTimeout(r, 120));
+    const beforeMidFlightClear = await cdp.evalJs(`({
+      basicText: document.querySelector('[data-diagnostic-btn="basic"]')?.textContent?.trim(),
+      basicDisabled: document.querySelector('[data-diagnostic-btn="basic"]')?.disabled,
+      signOutHidden: document.getElementById('sign-out-btn')?.hidden,
+      signOutDisabled: document.getElementById('sign-out-btn')?.disabled,
+    })`);
+    assert.equal(beforeMidFlightClear.basicText, 'Checking basic access…');
+    assert.equal(beforeMidFlightClear.basicDisabled, true);
+    assert.equal(beforeMidFlightClear.signOutHidden, false);
+    assert.equal(beforeMidFlightClear.signOutDisabled, false);
+    assert.equal(delayedAbortBasicHits, 1);
+
+    // Click Clear session while basic probe is mid-flight
+    await cdp.evalJs(`document.getElementById('sign-out-btn').click()`);
+    await new Promise((r) => setTimeout(r, 150));
+    const afterMidFlightClear = await cdp.evalJs(`({
+      btnText: document.getElementById('primary-action-btn')?.textContent?.trim(),
+      btnDisabled: document.getElementById('primary-action-btn')?.disabled,
+      signOutHidden: document.getElementById('sign-out-btn')?.hidden,
+    })`);
+    assert.equal(afterMidFlightClear.btnText, 'Check one lot');
+    assert.equal(afterMidFlightClear.btnDisabled, false, 'R3 P1-1: Clear session mid-flight must leave Check one lot enabled');
+    assert.equal(afterMidFlightClear.signOutHidden, true);
+
+    // Immediately start a fresh Check one lot and verify diagnostic probes are completely unstuck
+    delayedMode = 'instant-401';
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(
+      cdp,
+      `document.getElementById('primary-action-btn')?.textContent?.trim() === 'Inspect proof' && !document.getElementById('ruler-stage').hidden`,
+      20000,
+    );
+    await cdp.evalJs(`document.getElementById('primary-action-btn').click()`);
+    await waitForCondition(
+      cdp,
+      `!document.getElementById('proof-panel').hidden && !!document.querySelector('[data-diagnostic-btn="basic"]')`,
+      5000,
+    );
+    const afterFreshCheck = await cdp.evalJs(`({
+      basicText: document.querySelector('[data-diagnostic-btn="basic"]')?.textContent?.trim(),
+      basicDisabled: document.querySelector('[data-diagnostic-btn="basic"]')?.disabled,
+      advText: document.querySelector('[data-diagnostic-btn="advanced"]')?.textContent?.trim(),
+      advDisabled: document.querySelector('[data-diagnostic-btn="advanced"]')?.disabled,
+    })`);
+    assert.equal(afterFreshCheck.basicText, 'Check basic access');
+    assert.equal(afterFreshCheck.basicDisabled, false, 'R3 P1-1: basic probe must be unstuck on fresh check after mid-flight Clear session');
+    assert.equal(afterFreshCheck.advText, 'Try confidential quote');
+    assert.equal(afterFreshCheck.advDisabled, false);
+
+    // Verify clicking Check basic access on the fresh check succeeds cleanly
+    await cdp.evalJs(`document.querySelector('[data-diagnostic-btn="basic"]').click()`);
+    await waitForCondition(
+      cdp,
+      `(document.getElementById('proof-panel')?.textContent || '').includes('Basic quote · HTTP 401') && document.querySelector('[data-diagnostic-btn="basic"]')?.disabled === false`,
+      5000,
+    );
+
+    delayedFetchStopped = true;
+    for (const id of delayedTimers) clearTimeout(id);
+    delayedTimers.clear();
+    cdp.off('Fetch.requestPaused', onDelayedDiagFetch);
     await cdp.send('Fetch.disable');
 
     // End session wipe verification (L07)
@@ -1294,6 +1647,7 @@ async function main() {
     console.log(` - R2 P2-1 Slider keyboard verified (Shift+ArrowLeft/Right/Up/Down ±1.00 USDC with no double step, Enter commit, Escape revert, 0 requests)`);
     console.log(` - P1-3 proof <details> + focus persisted across >=2 ticks; P1-4 drag outside SVG committed; P1-5 IME verified`);
     console.log(` - 429 cooldown verified: initial tokens (Retry-After=2 & 60s fallback) + diagnostic basic/advanced probes (0 calls before expiry, 1 manual call after)`);
+    console.log(` - R3 P1-1 delayed probes (1.2s basic 401 & advanced 429) lock Return to public quote/cross-controls (0 forced calls), clear busy cleanly on finish/reopen, and abort cleanly on mid-flight Clear session`);
     console.log(` - /partner/ local synthetic-session / empty-balance / public-dry UI test (not live Partner JWT): hygiene, IME/slider/reset-axis, idle expiry auto-lock`);
     console.log(` - P2-1 360x800 mobile labels >=12px & 999999999999.99 fits; P2-2 140ms/180ms motion & 0ms reduced-motion verified`);
     console.log(` - P2-5 receipt bottom ${receiptMetrics.lastRequiredBottom.toFixed(1)}px <= 900px at 1440x900; Scope footer ${footerLines} lines`);
